@@ -1,0 +1,24 @@
+/target
+target/
+# 書き込み用のイメージ
+*.img
+*.bin
+*.elf
+# ROM・OS・ディスクイメージ・生成した CGROM は同梱しない（NOTICE.md 参照）
+/roms/
+*.DAT
+*.dat
+*.XDF
+*.xdf
+*.DIM
+*.dim
+*.LZH
+*.lzh
+# テストデータ（tools/fetch_sst.sh で取得）
+/third_party/
+# 実行時に書き出すもの
+iocs_console.bin
+*.png
+# macOS と、アプリが書き出した作業ファイル
+.DS_Store
+/Claude outputs/

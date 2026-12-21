@@ -1,0 +1,19 @@
+# Copy this file to .cargo/config.toml before building:
+#   mkdir -p .cargo && cp cargo-config.toml .cargo/config.toml
+# (It is kept outside .cargo/ so that it can be shipped by tools that do not
+# write into dot-directories.)
+
+[env]
+ESP_LOG = "info"
+
+[target.xtensa-esp32s3-none-elf]
+runner = "espflash flash --monitor --chip esp32s3 --flash-size 16mb --partition-table partitions.csv"
+
+[build]
+rustflags = [
+  "-C", "link-arg=-nostartfiles",
+]
+target = "xtensa-esp32s3-none-elf"
+
+[unstable]
+build-std = ["alloc", "core"]

@@ -1,0 +1,10 @@
+[package]
+name = "x68k-core"
+description = "Sharp X68000 machine emulation (no_std + alloc)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+m68k = { path = "../m68k" }

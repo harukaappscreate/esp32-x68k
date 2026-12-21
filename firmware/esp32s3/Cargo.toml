@@ -1,0 +1,46 @@
+[package]
+name = "x68k-esp32s3"
+description = "X68000 emulator firmware for ESP32-S3 (N16R8) with an ILI9341 display"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["haruka_apps"]
+
+[[bin]]
+name = "x68k-esp32s3"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+esp-hal = { version = "~1.2.2", features = ["esp32s3", "log-04", "unstable"] }
+esp-bootloader-esp-idf = { version = "0.6.0", features = ["esp32s3", "log-04"] }
+esp-storage = { version = "0.10.0", features = ["esp32s3"] }
+esp-alloc = { version = "0.11.0", features = ["esp32s3"] }
+# Logs go to the native USB port (USB-Serial-JTAG). Using `jtag-serial`
+# instead of `auto` avoids an esp-println 0.18.0 bug on ESP32-S3 where `auto`
+# reads the EP1 data FIFO (0x60038000) instead of USB_DEVICE_INT_RAW (0x60038008).
+# The panic handler is in main.rs.
+esp-println = { version = "0.18.0", default-features = false, features = ["esp32s3", "jtag-serial", "critical-section"] }
+log = "0.4.27"
+critical-section = "1.2.0"
+embassy-usb-driver = "0.2.2"
+
+m68k = { path = "../../crates/m68k" }
+x68k-core = { path = "../../crates/x68k-core" }
+flashfs = { path = "../../crates/flashfs" }
+x68k-frontend = { path = "../../crates/x68k-frontend" }
+
+[profile.dev]
+opt-level = "s"
+
+[profile.release]
+codegen-units = 1
+debug = 2
+lto = "fat"
+# Speed matters more than size for the emulator.
+opt-level = 3
+
+[patch.crates-io]
+# Fix split global_asm! in Reset (rustc does not guarantee ordering of separate items).
+xtensa-lx-rt = { path = "patches/xtensa-lx-rt" }

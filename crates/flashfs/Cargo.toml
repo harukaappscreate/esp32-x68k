@@ -1,0 +1,9 @@
+[package]
+name = "flashfs"
+description = "Minimal read-only FAT16 reader for a flash partition (no_std + alloc)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]

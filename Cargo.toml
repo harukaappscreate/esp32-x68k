@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["crates/m68k", "crates/x68k-core", "crates/x68k-pc", "crates/flashfs", "crates/x68k-frontend"]
+exclude = ["firmware/esp32s3"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["haruka_apps"]
+
+[profile.release]
+opt-level = 3
+debug = 1
+codegen-units = 1
+lto = "thin"
+
+[profile.dev]
+opt-level = 1

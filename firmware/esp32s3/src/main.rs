@@ -1,0 +1,1212 @@
+//! X68000 emulator firmware for the ESP32-S3 (N16R8) with an ILI9341.
+//!
+//! Copyright (c) 2026 haruka_apps. MIT License.
+//!
+//! - Display: ILI9341 on SPI2 (SCK 41, MOSI 42, DC 2, RESET 1, CS 3).
+//! - Keyboard: a terminal on the PC, through the native USB port
+//!   (USB-Serial-JTAG, a CDC serial device).
+//! - ROMs and floppy images: FAT16 volume in the "x68k" flash partition.
+//! - Logs: the native USB port when a host is attached, otherwise UART0.
+//!   The start-up log is also kept in RAM and shown again when the terminal
+//!   sends its first key, and with Ctrl+] s.
+//!
+//! Start-up progress is shown on the panel: it turns blue, then one green
+//! square per finished step (see `Step`). A step that fails gets a red (or
+//! magenta) square and the error is repeated on the terminal.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+mod display;
+mod storage;
+mod usb_composite;
+
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::cell::RefCell;
+use core::fmt::Write as _;
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use critical_section::Mutex;
+use display::Lcd;
+use esp_hal::clock::CpuClock;
+use esp_hal::delay::Delay;
+use esp_hal::gpio::{Level, Output, OutputConfig};
+use esp_hal::main;
+use esp_hal::psram::{FlashFreq, Psram, PsramConfig, PsramMode, SpiRamFreq};
+use esp_hal::spi::master::{Config as SpiConfig, Spi};
+use esp_hal::spi::Mode;
+use esp_hal::system::{reset_reason, CpuControl, Stack};
+use esp_hal::time::{Duration, Instant, Rate};
+use esp_hal::usb::otg::Usb;
+use esp_hal::{dma_rx_buffer, dma_tx_buffer};
+use esp_println::Printer;
+use esp_storage::FlashStorage;
+use log::{debug, error, info};
+use x68k_core::audio::AudioMixer;
+use x68k_core::{render, render::VideoState, Config, DateTime, Machine};
+use x68k_frontend::scale::View;
+use x68k_frontend::terminal::{self, Command, Terminal};
+
+esp_bootloader_esp_idf::esp_app_desc!();
+
+/// SPI clock of the display (40 MHz = 80 MHz / 2, ~30.7 ms full frame).
+const LCD_MHZ: u32 = 40;
+/// Target period between screen update starts (25 ms = 40 fps ceiling).
+const DRAW_INTERVAL_MS: u64 = 25;
+/// On-chip audio synthesis sample rate (matches UAC 1.0 descriptor).
+const AUDIO_HZ: u32 = usb_composite::SAMPLE_RATE;
+
+/// N16R8 modules have octal PSRAM. 40 MHz needs no timing tuning (esp-hal
+/// 1.2 does not do the tuning that 80 MHz octal PSRAM needs).
+const PSRAM_MODE: PsramMode = PsramMode::OctalSpi;
+const PSRAM_FREQ: SpiRamFreq = SpiRamFreq::Freq40m;
+
+const RED: u16 = 0xF800;
+const MAGENTA: u16 = 0xF81F;
+const BLUE: u16 = 0x001F;
+const GREEN: u16 = 0x07E0;
+
+/// Start-up steps, one square each on the panel (left to right).
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    Psram = 0,
+    Usb,
+    Partition,
+    FileSystem,
+    IplRom,
+    Machine,
+    Floppy,
+}
+
+fn mark(lcd: &mut Lcd<'_>, step: Step, colour: u16) {
+    lcd.rect(8 + step as usize * 32, 8, 24, 24, colour);
+}
+
+// ---------------------------------------------------------------------------
+// Logging: to esp-println (USB or UART) and into a RAM buffer that keeps the
+// start of the log, so it can be shown when the terminal is opened later.
+
+const BOOT_LOG_CAP: usize = 8192;
+
+struct BootLog {
+    buf: [u8; BOOT_LOG_CAP],
+    len: usize,
+}
+
+static BOOT_LOG: Mutex<RefCell<BootLog>> = Mutex::new(RefCell::new(BootLog { buf: [0; BOOT_LOG_CAP], len: 0 }));
+
+/// A line being formatted, without allocating (the logger runs before the
+/// heap exists). Long lines are cut.
+struct Line {
+    buf: [u8; 256],
+    len: usize,
+}
+
+impl core::fmt::Write for Line {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let n = s.len().min(self.buf.len() - self.len);
+        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
+struct Logger;
+
+fn console_write(bytes: &[u8]) {
+    if usb_composite::USB_CDC_ACTIVE.load(Ordering::Acquire) {
+        usb_composite::cdc_write(bytes);
+    } else {
+        Printer::write_bytes(bytes);
+    }
+}
+
+impl log::Log for Logger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::Level::Info
+    }
+
+    fn log(&self, record: &log::Record) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let mut line = Line { buf: [0; 256], len: 0 };
+        let ms = Instant::now().duration_since_epoch().as_millis();
+        let _ = write!(line, "[{:6}ms {}] {}", ms, record.level(), record.args());
+        // Room for the line end even if the text was cut.
+        line.len = line.len.min(line.buf.len() - 2);
+        line.buf[line.len] = b'\r';
+        line.buf[line.len + 1] = b'\n';
+        line.len += 2;
+        console_write(&line.buf[..line.len]);
+        critical_section::with(|cs| {
+            if let Ok(mut l) = BOOT_LOG.borrow(cs).try_borrow_mut() {
+                let n = line.len.min(BOOT_LOG_CAP - l.len);
+                let at = l.len;
+                l.buf[at..at + n].copy_from_slice(&line.buf[..n]);
+                l.len += n;
+            }
+        });
+    }
+
+    fn flush(&self) {}
+}
+
+static LOGGER: Logger = Logger;
+
+fn dump_boot_log() {
+    console_write(b"\r\n--- start-up log ---\r\n");
+    critical_section::with(|cs| {
+        if let Ok(l) = BOOT_LOG.borrow(cs).try_borrow() {
+            console_write(&l.buf[..l.len]);
+        }
+    });
+    console_write(b"--- end of start-up log ---\r\n");
+}
+
+fn say(s: &str) {
+    console_write(s.as_bytes());
+}
+
+/// Keep repeating the panic: the terminal may be opened after it happened.
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    let delay = Delay::new();
+    let mut line = Line { buf: [0; 256], len: 0 };
+    let _ = write!(line, "\r\n*** PANIC: {}\r\n", info);
+    loop {
+        console_write(&line.buf[..line.len]);
+        dump_boot_log();
+        delay.delay_millis(5000);
+    }
+}
+
+/// Stop with a coloured square for the failed step, repeating the error.
+fn fail(lcd: &mut Lcd<'_>, step: Step, colour: u16, msg: &str) -> ! {
+    error!("step {:?} failed: {}", step, msg);
+    mark(lcd, step, colour);
+    let delay = Delay::new();
+    let mut line = Line { buf: [0; 256], len: 0 };
+    let _ = write!(line, "\r\nERROR at step {:?}: {}\r\n", step, msg);
+    loop {
+        delay.delay_millis(5000);
+        dump_boot_log();
+        console_write(&line.buf[..line.len]);
+    }
+}
+
+/// Write and read back the whole PSRAM. Returns the number of bad words.
+fn test_psram(start: *mut u8, size: usize) -> usize {
+    let words = size / 4;
+    let p = start as *mut u32;
+    let pattern = |i: usize| (i as u32).wrapping_mul(0x9E37_79B9) ^ 0xA5A5_5A5A;
+    for i in 0..words {
+        unsafe { p.add(i).write_volatile(pattern(i)) };
+    }
+    let mut bad = 0;
+    for i in 0..words {
+        if unsafe { p.add(i).read_volatile() } != pattern(i) {
+            bad += 1;
+        }
+    }
+    bad
+}
+
+/// Average CPU cycles per instruction measured by `x68k-pc --profile`
+/// during Human68k A> steady state (frames 900..1500): 14.39 => 14.
+const PROF_AVG_CYC: u64 = 14;
+/// Frames to run for each non-destructive empty-CPU floor probe.
+const PROF_EMPTY_FRAMES: u32 = 200;
+
+/// ESP32-S3 EXTMEM cache performance counter helpers (read-only).
+mod extmem {
+    const BASE: usize = 0x600C_4000;
+    const DCACHE_CTRL: usize = BASE + 0x00;
+    const ICACHE_CTRL: usize = BASE + 0x60;
+    const IBUS_ACS_MISS_CNT: usize = BASE + 0xC8;
+    const IBUS_ACS_CNT: usize = BASE + 0xCC;
+    const DBUS_ACS_FLASH_MISS_CNT: usize = BASE + 0xD0;
+    const DBUS_ACS_SPIRAM_MISS_CNT: usize = BASE + 0xD4;
+    const DBUS_ACS_CNT: usize = BASE + 0xD8;
+    const CACHE_CONF_MISC: usize = BASE + 0x14C;
+
+    #[inline(always)]
+    fn read_reg(addr: usize) -> u32 {
+        unsafe { (addr as *const u32).read_volatile() }
+    }
+
+    pub fn ctrl_regs() -> (u32, u32, u32) {
+        (read_reg(ICACHE_CTRL), read_reg(DCACHE_CTRL), read_reg(CACHE_CONF_MISC))
+    }
+
+    #[derive(Clone, Copy, Default)]
+    pub struct CacheSnap {
+        pub ibus_miss: u32,
+        pub ibus_cnt: u32,
+        pub dbus_flash_miss: u32,
+        pub dbus_spiram_miss: u32,
+        pub dbus_cnt: u32,
+    }
+
+    impl CacheSnap {
+        pub fn read() -> Self {
+            Self {
+                ibus_miss: read_reg(IBUS_ACS_MISS_CNT),
+                ibus_cnt: read_reg(IBUS_ACS_CNT),
+                dbus_flash_miss: read_reg(DBUS_ACS_FLASH_MISS_CNT),
+                dbus_spiram_miss: read_reg(DBUS_ACS_SPIRAM_MISS_CNT),
+                dbus_cnt: read_reg(DBUS_ACS_CNT),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Default)]
+    pub struct CacheAcc {
+        pub ibus_miss: u64,
+        pub ibus_cnt: u64,
+        pub dbus_flash_miss: u64,
+        pub dbus_spiram_miss: u64,
+        pub dbus_cnt: u64,
+    }
+
+    impl CacheAcc {
+        pub fn add_delta(&mut self, prev: CacheSnap, cur: CacheSnap) {
+            self.ibus_miss += cur.ibus_miss.wrapping_sub(prev.ibus_miss) as u64;
+            self.ibus_cnt += cur.ibus_cnt.wrapping_sub(prev.ibus_cnt) as u64;
+            self.dbus_flash_miss += cur.dbus_flash_miss.wrapping_sub(prev.dbus_flash_miss) as u64;
+            self.dbus_spiram_miss += cur.dbus_spiram_miss.wrapping_sub(prev.dbus_spiram_miss) as u64;
+            self.dbus_cnt += cur.dbus_cnt.wrapping_sub(prev.dbus_cnt) as u64;
+        }
+    }
+}
+
+/// Format ratio `num / den` as basis points (`X.XX%`).
+fn pct_x100(num: u64, den: u64) -> (u64, u64) {
+    if den == 0 {
+        return (0, 0);
+    }
+    let bp = num.saturating_mul(10_000) / den;
+    (bp / 100, bp % 100)
+}
+
+#[derive(Clone, Copy)]
+struct ProfState {
+    start: Instant,
+    start_cycles: u64,
+    start_wakeups: u64,
+    start_c1_draws: u32,
+    start_c1_draw_ms: u32,
+    start_opm_keyons: u64,
+    start_adpcm_bytes: u64,
+    start_audio_samples: u32,
+    run_us: u64,
+    audio_us: u64,
+    draw_us: u64,
+    wait_us: u64,
+    draw_count: u32,
+    last_cache: extmem::CacheSnap,
+    cache: extmem::CacheAcc,
+}
+
+/// Short IRAM spin loop (~60 us at 240 MHz) so Core 1 polls USB responsively
+/// without thrashing the shared Flash I-Cache.
+#[esp_hal::ram]
+fn core1_short_spin() {
+    let mut n = 4_000u32;
+    while n != 0 {
+        core::hint::black_box(n);
+        n -= 1;
+    }
+}
+
+/// Core 1 stack for LCD rendering, audio synthesis, and USB composite polling.
+static mut APP_CORE_STACK: Stack<16384> = Stack::new();
+/// Hot Core 1 workspaces placed in internal SRAM to avoid PSRAM cache contention.
+static mut CORE1_SCRATCH: [u16; 1024] = [0; 1024];
+static mut CORE1_MIXER: Option<AudioMixer> = None;
+static mut CORE1_PKT: Option<DisplayPacket> = None;
+static mut MACHINE: Option<Machine> = None;
+
+struct AudioHandoff {
+    target_cycle: u64,
+    reset_gen: u32,
+    opm_events: Vec<(u64, u8, u8)>,
+    adpcm_events: Vec<(u64, i16, i16)>,
+}
+
+static AUDIO_HANDOFF: Mutex<RefCell<Option<AudioHandoff>>> = Mutex::new(RefCell::new(None));
+static AUDIO_HANDOFF_READY: AtomicBool = AtomicBool::new(false);
+static CORE1_AUDIO_SAMPLES: AtomicU32 = AtomicU32::new(0);
+static CORE1_AUDIO_PEAK: AtomicI32 = AtomicI32::new(0);
+static CORE1_AUDIO_SKIPS: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Clone)]
+struct DisplayPacket {
+    video: VideoState,
+    view: View,
+    rotate180: bool,
+}
+
+impl DisplayPacket {
+    fn copy_from(&mut self, other: &DisplayPacket) {
+        self.video.copy_from(&other.video);
+        self.view = other.view;
+        self.rotate180 = other.rotate180;
+    }
+}
+
+static DISPLAY_PKT: Mutex<RefCell<Option<DisplayPacket>>> = Mutex::new(RefCell::new(None));
+static NEED_SNAPSHOT: AtomicBool = AtomicBool::new(false);
+static FORCE_DRAW: AtomicBool = AtomicBool::new(false);
+static CORE1_DRAWS: AtomicU32 = AtomicU32::new(0);
+static CORE1_DRAW_MS_TOTAL: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Clone, Copy)]
+struct VramPtrs {
+    tvram: *const u8,
+    gvram: *const u8,
+    pcg: *const u8,
+}
+
+unsafe impl Send for VramPtrs {}
+
+struct Core1Audio {
+    usb: usb_composite::UsbComposite,
+    mixer: &'static mut AudioMixer,
+    opm_q: VecDeque<(u64, u8, u8)>,
+    adpcm_q: VecDeque<(u64, i16, i16)>,
+    chunk_buf: [i16; 64],
+    local_target: u64,
+    local_reset_gen: u32,
+}
+
+impl display::TickHook for Core1Audio {
+    fn on_tick(&mut self) {
+        self.usb.poll();
+        let mut do_reset = false;
+        if AUDIO_HANDOFF_READY.swap(false, Ordering::AcqRel) {
+            critical_section::with(|cs| {
+                if let Some(h) = AUDIO_HANDOFF.borrow(cs).borrow_mut().as_mut() {
+                    self.local_target = h.target_cycle;
+                    if h.reset_gen != self.local_reset_gen {
+                        self.local_reset_gen = h.reset_gen;
+                        do_reset = true;
+                        h.opm_events.clear();
+                        h.adpcm_events.clear();
+                    } else {
+                        for ev in h.opm_events.drain(..) {
+                            if self.opm_q.len() < 4096 {
+                                self.opm_q.push_back(ev);
+                            }
+                        }
+                        for ev in h.adpcm_events.drain(..) {
+                            if self.adpcm_q.len() < 8192 {
+                                self.adpcm_q.push_back(ev);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        if do_reset {
+            *self.mixer = AudioMixer::new(AUDIO_HZ, self.local_target);
+            self.opm_q.clear();
+            self.adpcm_q.clear();
+            self.usb.clear_pcm();
+            return;
+        }
+        let mut did_synth = false;
+        if usb_composite::USB_TEST_TONE.load(Ordering::Relaxed) {
+            self.mixer.skip_until(self.local_target, &mut self.opm_q, &mut self.adpcm_q);
+            self.usb.clear_pcm();
+        } else if usb_composite::USB_AUDIO_STREAMING.load(Ordering::Acquire) {
+            if self.local_target > self.mixer.last_cycle().saturating_add(2_500_000) {
+                self.mixer.skip_until(self.local_target - 500_000, &mut self.opm_q, &mut self.adpcm_q);
+                CORE1_AUDIO_SKIPS.fetch_add(1, Ordering::Relaxed);
+            }
+            if self.usb.pcm_len_frames() < 768 && self.usb.pcm_free_frames() >= 32 {
+                let n = self.mixer.render_chunk(
+                    self.local_target,
+                    32,
+                    &mut self.opm_q,
+                    &mut self.adpcm_q,
+                    &mut self.chunk_buf,
+                );
+                if n > 0 {
+                    self.usb.push_pcm(&self.chunk_buf[..n * 2]);
+                    CORE1_AUDIO_SAMPLES.fetch_add(n as u32, Ordering::Relaxed);
+                    let mut peak = CORE1_AUDIO_PEAK.load(Ordering::Relaxed);
+                    let mut changed = false;
+                    for &s in &self.chunk_buf[..n * 2] {
+                        let a = (s as i32).abs();
+                        if a > peak {
+                            peak = a;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        CORE1_AUDIO_PEAK.store(peak, Ordering::Relaxed);
+                    }
+                    did_synth = true;
+                } else if self.usb.pcm_len_frames() < 384 {
+                    // Keep USB audio continuous with gentle >>7 ADPCM decay when emulation runs below 10 MHz.
+                    let n = self.mixer.render_free_run(32, &mut self.chunk_buf);
+                    self.usb.push_pcm(&self.chunk_buf[..n * 2]);
+                    CORE1_AUDIO_SAMPLES.fetch_add(n as u32, Ordering::Relaxed);
+                    did_synth = true;
+                }
+            }
+        } else {
+            self.mixer.skip_until(self.local_target, &mut self.opm_q, &mut self.adpcm_q);
+            self.usb.clear_pcm();
+        }
+        if did_synth {
+            self.usb.poll();
+        }
+    }
+}
+
+fn core1_main(
+    mut lcd: Box<Lcd<'static>>,
+    vram: VramPtrs,
+    core1_pkt: &'static mut DisplayPacket,
+    core1_scratch: &'static mut [u16],
+    mut audio: Core1Audio,
+) -> ! {
+    use display::TickHook as _;
+    let mut last_draw = Instant::now() - Duration::from_millis(DRAW_INTERVAL_MS);
+    loop {
+        audio.on_tick();
+        let forced = FORCE_DRAW.load(Ordering::Acquire) && FORCE_DRAW.swap(false, Ordering::AcqRel);
+        if !forced && last_draw.elapsed() < Duration::from_millis(DRAW_INTERVAL_MS) {
+            core1_short_spin();
+            continue;
+        }
+        let frame_start = Instant::now();
+        if !NEED_SNAPSHOT.load(Ordering::Acquire) {
+            critical_section::with(|cs| {
+                if let Some(src) = DISPLAY_PKT.borrow(cs).borrow().as_ref() {
+                    core1_pkt.copy_from(src);
+                }
+            });
+            NEED_SNAPSHOT.store(true, Ordering::Release);
+        }
+        if core1_pkt.rotate180 != lcd.rotate180 {
+            lcd.set_rotation(core1_pkt.rotate180);
+        }
+        unsafe {
+            lcd.draw_snapshot(
+                &core1_pkt.video,
+                vram.tvram,
+                vram.gvram,
+                vram.pcg,
+                core1_pkt.view,
+                core1_scratch,
+                &mut audio,
+            );
+        }
+        let draw_ms = frame_start.elapsed().as_millis() as u32;
+        last_draw = frame_start;
+        CORE1_DRAWS.fetch_add(1, Ordering::Relaxed);
+        CORE1_DRAW_MS_TOTAL.fetch_add(draw_ms, Ordering::Relaxed);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn log_bench_window(label: &str, prof_label: &str, range: &str, m: &Machine, p: ProfState, pace_10mhz: bool) {
+    let total_us = p.start.elapsed().as_micros();
+    let ms = (total_us / 1000).max(1);
+    let cyc = (m.cycles() - p.start_cycles).max(1);
+    let khz = cyc * 1000 / ms / 1000;
+    let other_us = total_us.saturating_sub(p.run_us + p.audio_us + p.draw_us + p.wait_us);
+    let total_ns_x10 = total_us.saturating_mul(10_000) / cyc;
+    let run_ns_x10 = p.run_us.saturating_mul(10_000) / cyc;
+    let aud_ns_x10 = p.audio_us.saturating_mul(10_000) / cyc;
+    let draw_ns_x10 = p.draw_us.saturating_mul(10_000) / cyc;
+    let wait_ns_x10 = p.wait_us.saturating_mul(10_000) / cyc;
+    let other_ns_x10 = other_us.saturating_mul(10_000) / cyc;
+    let c1_draws = CORE1_DRAWS.load(Ordering::Relaxed).wrapping_sub(p.start_c1_draws);
+    let c1_ms = CORE1_DRAW_MS_TOTAL.load(Ordering::Relaxed).wrapping_sub(p.start_c1_draw_ms);
+    let c1_avg_ms = if c1_draws > 0 { c1_ms / c1_draws } else { 0 };
+    let (run_p, run_f) = pct_x100(p.run_us, total_us);
+    let (aud_p, aud_f) = pct_x100(p.audio_us, total_us);
+    let (draw_p, draw_f) = pct_x100(p.draw_us, total_us);
+    let (wait_p, wait_f) = pct_x100(p.wait_us, total_us);
+    let (oth_p, oth_f) = pct_x100(other_us, total_us);
+    let keyons = m.bus.opm.keyon_count - p.start_opm_keyons;
+    let adpcm_bytes = m.bus.adpcm.bytes_played - p.start_adpcm_bytes;
+    let wakeups = m.bus.stats.event_wakeups - p.start_wakeups;
+    let cyc_per_w = cyc / wakeups.max(1);
+    let (im_p, im_f) = pct_x100(p.cache.ibus_miss, p.cache.ibus_cnt);
+    let (dm_p, dm_f) = pct_x100(p.cache.dbus_spiram_miss, p.cache.dbus_cnt);
+    let (sw, sh) = render::screen_size(&m.bus);
+    let audio_samples = CORE1_AUDIO_SAMPLES.load(Ordering::Relaxed).wrapping_sub(p.start_audio_samples);
+    let audio_peak = CORE1_AUDIO_PEAK.load(Ordering::Relaxed);
+    info!(
+        "{}: frames {}, {} cycles in {} ms => {} kHz ({}% of 10 MHz), {}x{}, pace={}, audio {} Hz, peak={}, keyons={}, adpcm={} B, samples={}, iso_pkts={}, underruns={}, iso_resets={}, skips={}",
+        label,
+        range,
+        cyc,
+        ms,
+        khz,
+        khz / 100,
+        sw,
+        sh,
+        if pace_10mhz { "10MHz" } else { "MAX" },
+        AUDIO_HZ,
+        audio_peak,
+        keyons,
+        adpcm_bytes,
+        audio_samples,
+        usb_composite::USB_ISO_PACKETS.load(Ordering::Relaxed),
+        usb_composite::USB_ISO_UNDERRUNS.load(Ordering::Relaxed),
+        usb_composite::USB_ISO_RESETS.load(Ordering::Relaxed),
+        CORE1_AUDIO_SKIPS.load(Ordering::Relaxed)
+    );
+    info!(
+        "{}: total={}.{} ns/c ({} kHz) | run={}.{} ns/c ({}.{:02}%) | audio={}.{} ns/c ({}.{:02}%) | handoff={}.{} ns/c ({}.{:02}%, {}x) | c1={}x/{}ms | wait={}.{} ns/c ({}.{:02}%) | other={}.{} ns/c ({}.{:02}%) | w={} ({} c/w)",
+        prof_label,
+        total_ns_x10 / 10, total_ns_x10 % 10, khz,
+        run_ns_x10 / 10, run_ns_x10 % 10, run_p, run_f,
+        aud_ns_x10 / 10, aud_ns_x10 % 10, aud_p, aud_f,
+        draw_ns_x10 / 10, draw_ns_x10 % 10, draw_p, draw_f, p.draw_count,
+        c1_draws, c1_avg_ms,
+        wait_ns_x10 / 10, wait_ns_x10 % 10, wait_p, wait_f,
+        other_ns_x10 / 10, other_ns_x10 % 10, oth_p, oth_f,
+        wakeups, cyc_per_w
+    );
+    info!(
+        "{}: ibus miss={}/{} ({}.{:02}%) | dbus spiram miss={}/{} ({}.{:02}%) | dbus flash miss={}",
+        prof_label,
+        p.cache.ibus_miss, p.cache.ibus_cnt, im_p, im_f,
+        p.cache.dbus_spiram_miss, p.cache.dbus_cnt, dm_p, dm_f,
+        p.cache.dbus_flash_miss
+    );
+}
+
+/// Return `"SRAM"` for internal ESP32-S3 RAM (`0x3FC0_0000+`) or `"PSRAM"`.
+fn ptr_region(p: *const u8) -> &'static str {
+    if (p as usize) >= 0x3FC0_0000 { "SRAM" } else { "PSRAM" }
+}
+
+fn log_ptrs(m: &Machine) {
+    let mp = m as *const Machine as *const u8;
+    let pcg = m.bus.sprite.pcg.as_ptr();
+    let regs = m.bus.sprite.regs.as_ptr() as *const u8;
+    let pal = m.bus.vc.palette.as_ptr() as *const u8;
+    let nz = m.bus.mem.tvram_row_nz.as_ptr() as *const u8;
+    let sram = m.bus.mem.sram.as_ptr();
+    let ram = m.bus.mem.ram.as_ptr();
+    info!(
+        "ptrs: machine={:p}({}) pcg={:p}({}) regs={:p}({}) pal={:p}({}) nz={:p}({}) sram={:p}({}) ram={:p}({})",
+        mp, ptr_region(mp),
+        pcg, ptr_region(pcg),
+        regs, ptr_region(regs),
+        pal, ptr_region(pal),
+        nz, ptr_region(nz),
+        sram, ptr_region(sram),
+        ram, ptr_region(ram)
+    );
+}
+
+#[allow(clippy::large_stack_frames)]
+#[main]
+fn main() -> ! {
+    unsafe {
+        let _ = log::set_logger_racy(&LOGGER);
+        log::set_max_level_racy(log::LevelFilter::Info);
+    }
+    let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
+    let reason = reset_reason();
+    info!("x68k-esp32s3 {} start (reset_reason={:?})", env!("CARGO_PKG_VERSION"), reason);
+
+    // Use the 64 KB reclaimed bootloader RAM region as internal SRAM heap,
+    // leaving maximum space for .stack and avoiding extra .bss heap pressure.
+    esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 65536);
+
+    // The panel first, so that it shows how far the start-up got.
+    let dc = Output::new(peripherals.GPIO2, Level::High, OutputConfig::default());
+    let rst = Output::new(peripherals.GPIO1, Level::High, OutputConfig::default());
+    let spi =
+        Spi::new(peripherals.SPI2, SpiConfig::default().with_frequency(Rate::from_mhz(LCD_MHZ)).with_mode(Mode::_0))
+            .unwrap()
+            .with_sck(peripherals.GPIO41)
+            .with_mosi(peripherals.GPIO42)
+            .with_cs(peripherals.GPIO3)
+            .with_dma(peripherals.DMA_CH0)
+            .with_buffers(dma_rx_buffer!(64).unwrap(), dma_tx_buffer!(64).unwrap());
+    let tx_a = dma_tx_buffer!(display::BAND_BYTES).unwrap();
+    let tx_b = dma_tx_buffer!(display::BAND_BYTES).unwrap();
+    let mut lcd = Box::new(Lcd::new(spi, dc, rst, tx_a, tx_b));
+    lcd.init();
+    lcd.fill(BLUE);
+    info!("panel: initialised, SPI {} MHz, filled blue (reset_reason={:?})", LCD_MHZ, reason);
+    // Pause briefly with the blue screen visible before touching PSRAM so
+    // logs remain easy to read if anything fails later.
+    Delay::new().delay_millis(2000);
+
+    // 8 MB octal PSRAM for the X68000's memories, tested before use.
+    // Match flash_frequency to the 40 MHz DIO flash header so octal_spi_impl
+    // does not overclock SPI0 XIP flash to 80 MHz without timing tuning.
+    let psram = Psram::new(
+        peripherals.PSRAM,
+        PsramConfig {
+            mode: PSRAM_MODE,
+            flash_frequency: FlashFreq::FlashFreq40m,
+            ram_frequency: PSRAM_FREQ,
+            ..Default::default()
+        },
+    );
+    let (start, size) = psram.raw_parts();
+    if size == 0 {
+        fail(&mut lcd, Step::Psram, RED, "PSRAM not found");
+    }
+    let t = Instant::now();
+    let bad = test_psram(start, size);
+    info!("PSRAM: {} bytes at {:p}, test {} bad words in {} ms", size, start, bad, t.elapsed().as_millis());
+    if bad != 0 {
+        fail(&mut lcd, Step::Psram, RED, &format!("PSRAM test: {} bad words", bad));
+    }
+    esp_alloc::psram_allocator!(&psram);
+    info!("heap: {} bytes free", esp_alloc::HEAP.free());
+    mark(&mut lcd, Step::Psram, GREEN);
+
+    // USB-OTG will be initialized on Core 1 after all boot checks finish so
+    // USB-Serial-JTAG remains available if any early step fails.
+    mark(&mut lcd, Step::Usb, GREEN);
+
+    // ROMs and disks from flash.
+    let flash = FlashStorage::new(peripherals.FLASH);
+    let part = match storage::open_partition(flash) {
+        Ok(p) => p,
+        Err(e) => fail(&mut lcd, Step::Partition, RED, &e),
+    };
+    mark(&mut lcd, Step::Partition, GREEN);
+    let fs = match storage::Fs::mount(part) {
+        Ok(f) => f,
+        Err(e) => fail(&mut lcd, Step::FileSystem, RED, &format!("{} (write the image made by tools/make_flashfs.py)", e)),
+    };
+    let files = fs.list();
+    for f in &files {
+        info!("x68k partition: {} {} bytes", f.name, f.size);
+    }
+    mark(&mut lcd, Step::FileSystem, GREEN);
+    let iplrom = match fs.read_file("IPLROM.DAT") {
+        Some(d) => d,
+        None => fail(&mut lcd, Step::IplRom, MAGENTA, "IPLROM.DAT not found in the x68k partition"),
+    };
+    let cgrom = fs.read_file("CGROM.DAT");
+    if cgrom.is_none() {
+        info!("CGROM.DAT not found: text will be invisible");
+    }
+    mark(&mut lcd, Step::IplRom, GREEN);
+    // Pre-allocate hot audio event queues in internal SRAM before Machine::new
+    // allocates sprite/palette/tvram_row_nz and overflows cold 16 KB SRAM to PSRAM.
+    // Right-size to ~16 KB total (VecDeque allocates (n+1).next_power_of_two() slots).
+    critical_section::with(|cs| {
+        *AUDIO_HANDOFF.borrow(cs).borrow_mut() = Some(AudioHandoff {
+            target_cycle: 0,
+            reset_gen: 0,
+            opm_events: Vec::with_capacity(128),
+            adpcm_events: Vec::with_capacity(256),
+        });
+    });
+    let core1_opm_q: VecDeque<(u64, u8, u8)> = VecDeque::with_capacity(127);
+    let core1_adpcm_q: VecDeque<(u64, i16, i16)> = VecDeque::with_capacity(511);
+    let m: &'static mut Machine = unsafe {
+        let slot = &mut *core::ptr::addr_of_mut!(MACHINE);
+        *slot = Some(Machine::new(
+            Config { ram_size: 2 * 1024 * 1024, date: DateTime::DEFAULT },
+            &iplrom,
+            cgrom.as_deref(),
+        ));
+        slot.as_mut().unwrap()
+    };
+    drop(iplrom);
+    drop(cgrom);
+    log_ptrs(m);
+    {
+        let oq = core1_opm_q.as_slices().0.as_ptr() as *const u8;
+        let aq = core1_adpcm_q.as_slices().0.as_ptr() as *const u8;
+        info!(
+            "qptrs: opm_q={:p}({} cap={}) adpcm_q={:p}({} cap={})",
+            oq, ptr_region(oq), core1_opm_q.capacity(),
+            aq, ptr_region(aq), core1_adpcm_q.capacity()
+        );
+    }
+    mark(&mut lcd, Step::Machine, GREEN);
+    let mut disks: Vec<String> =
+        files.iter().map(|f| f.name.clone()).filter(|n| n.ends_with(".XDF") || n.ends_with(".DIM")).collect();
+    disks.sort();
+    for (drive, name) in disks.iter().take(2).enumerate() {
+        let ok = match fs.disk(name) {
+            Some(d) => m.insert_floppy(drive, Box::new(d), false),
+            None => false,
+        };
+        if ok {
+            info!("FD{}: {}", drive, name);
+        } else {
+            error!("{}: cannot use as a floppy image", name);
+        }
+    }
+    mark(&mut lcd, Step::Floppy, GREEN);
+    m.bus.opm.audio_enabled = true;
+    m.bus.adpcm.audio_enabled = true;
+    let core1_mixer: &'static mut AudioMixer = unsafe {
+        let slot = &mut *core::ptr::addr_of_mut!(CORE1_MIXER);
+        *slot = Some(AudioMixer::new(AUDIO_HZ, m.cycles()));
+        slot.as_mut().unwrap()
+    };
+    core1_mixer.sync_opm_state(&m.bus.opm.regs);
+    critical_section::with(|cs| {
+        if let Some(h) = AUDIO_HANDOFF.borrow(cs).borrow_mut().as_mut() {
+            h.target_cycle = m.cycles();
+        }
+    });
+    info!("audio: enabled at {} Hz (Core 1 synth + USB UAC1)", AUDIO_HZ);
+    info!("heap after setup: {} bytes free; running", esp_alloc::HEAP.free());
+    // Let the squares be seen before the X68000 screen replaces them.
+    Delay::new().delay_millis(1000);
+
+    let mut term = Terminal::new();
+    // Start with a 1:1 window on the bottom left of the 768x512 screen,
+    // where the A> prompt is; Ctrl+] v switches to the whole screen.
+    let mut view = View::Crop { x: 0, y: 272 };
+    let mut rotate180 = false;
+
+    // Seed the shared display snapshot and launch LCD + USB + audio on Core 1.
+    let init_pkt = DisplayPacket { video: VideoState::from_bus(&m.bus), view, rotate180 };
+    let core1_pkt: &'static mut DisplayPacket = unsafe {
+        let slot = &mut *core::ptr::addr_of_mut!(CORE1_PKT);
+        *slot = Some(init_pkt.clone());
+        slot.as_mut().unwrap()
+    };
+    critical_section::with(|cs| {
+        *DISPLAY_PKT.borrow(cs).borrow_mut() = Some(init_pkt);
+    });
+    let vram_ptrs = VramPtrs {
+        tvram: m.bus.mem.tvram.as_ptr(),
+        gvram: m.bus.mem.gvram.as_ptr(),
+        pcg: m.bus.sprite.pcg.as_ptr(),
+    };
+    let core1_scratch: &'static mut [u16] = unsafe { &mut *core::ptr::addr_of_mut!(CORE1_SCRATCH) };
+    let usb_fs = peripherals.USB_FS;
+    let usb_dp = peripherals.GPIO20;
+    let usb_dm = peripherals.GPIO19;
+
+    let mut cpu_control = CpuControl::new(peripherals.CPU_CTRL);
+    let _app_core = cpu_control
+        .start_app_core(unsafe { &mut *core::ptr::addr_of_mut!(APP_CORE_STACK) }, move || {
+            // Switch console output from USB-Serial-JTAG to USB-OTG CDC ring buffer.
+            usb_composite::USB_CDC_ACTIVE.store(true, Ordering::Release);
+            let usb_otg = Usb::new_fs(usb_fs, usb_dp, usb_dm);
+            let mut usb = usb_composite::UsbComposite::new(usb_otg);
+            usb.poll();
+            let audio = Core1Audio {
+                usb,
+                mixer: core1_mixer,
+                opm_q: core1_opm_q,
+                adpcm_q: core1_adpcm_q,
+                chunk_buf: [0i16; 64],
+                local_target: 0,
+                local_reset_gen: 0,
+            };
+            core1_main(lcd, vram_ptrs, core1_pkt, core1_scratch, audio);
+        })
+        .unwrap();
+    info!("display+usb+audio: running on Core 1 (SPI {} MHz, interval {} ms, {} Hz)", LCD_MHZ, DRAW_INTERVAL_MS, AUDIO_HZ);
+
+    let mut frames = 0u64;
+    let mut quiet_polls = 0u32;
+    let mut stat_time = Instant::now();
+    let mut stat_cycles = m.cycles();
+    let mut prof: Option<ProfState> = None;
+    let boot = Instant::now();
+    let mut greeted = false;
+    let mut pace_10mhz = true;
+    let mut pace_origin_time = Instant::now();
+    let mut pace_origin_cycles = m.cycles();
+    let pace_delay = Delay::new();
+    let mut last_screen_size = render::screen_size(&m.bus);
+
+    loop {
+        // Input from the CDC terminal (or 1200-baud bootloader request).
+        if usb_composite::USB_BOOTLOADER_REQ.load(Ordering::Acquire) {
+            say("\r\n[boot] Entering ROM download mode (0x303a:0x1001)...\r\n");
+            Delay::new().delay_millis(150);
+            usb_composite::enter_download_mode();
+        }
+        let mut buf = [0u8; 64];
+        let mut n = 0;
+        while n < buf.len() {
+            match usb_composite::cdc_read_byte() {
+                Some(b) => {
+                    buf[n] = b;
+                    n += 1;
+                }
+                None => break,
+            }
+        }
+        if n > 0 && !greeted {
+            // The terminal was probably opened after the start-up.
+            greeted = true;
+            dump_boot_log();
+            say(terminal::HELP);
+        }
+        for &b in &buf[..n] {
+            term.feed(b);
+        }
+        if n == 0 {
+            quiet_polls += 1;
+            if quiet_polls == 3 {
+                term.flush_escape();
+            }
+        } else {
+            quiet_polls = 0;
+        }
+        while let Some(k) = term.keys.pop_front() {
+            m.key(k.code, k.pressed);
+        }
+        while let Some(c) = term.commands.pop_front() {
+            match c {
+                Command::ToggleView => {
+                    view = match view {
+                        View::Fit => View::Crop { x: 0, y: 272 },
+                        View::Crop { .. } => View::Fit,
+                    };
+                    critical_section::with(|cs| {
+                        if let Some(pkt) = DISPLAY_PKT.borrow(cs).borrow_mut().as_mut() {
+                            pkt.video.update_from_bus(&m.bus);
+                            pkt.view = view;
+                            pkt.rotate180 = rotate180;
+                        }
+                    });
+                    NEED_SNAPSHOT.store(false, Ordering::Release);
+                    FORCE_DRAW.store(true, Ordering::Release);
+                }
+                Command::Pan(dx, dy) => {
+                    view = view.pan(dx, dy, render::screen_size(&m.bus), (display::W as u32, display::H as u32));
+                    critical_section::with(|cs| {
+                        if let Some(pkt) = DISPLAY_PKT.borrow(cs).borrow_mut().as_mut() {
+                            pkt.video.update_from_bus(&m.bus);
+                            pkt.view = view;
+                            pkt.rotate180 = rotate180;
+                        }
+                    });
+                    NEED_SNAPSHOT.store(false, Ordering::Release);
+                    FORCE_DRAW.store(true, Ordering::Release);
+                }
+                Command::DumpText => {
+                    say("\r\n");
+                    for (i, l) in render::scrape_text(&m.bus, 96, 32).iter().enumerate() {
+                        if !l.is_empty() {
+                            say(&format!("{:2}|{}\r\n", i, l));
+                        }
+                    }
+                }
+                Command::Stats => {
+                    dump_boot_log();
+                    let secs = boot.elapsed().as_millis() as f64 / 1000.0;
+                    say(&format!(
+                        "frames {} cycles {} ({:.1} s emulated in {:.1} s), pc {:06X}, fdc sectors {}, opm_keyons {}, adpcm_bytes {}, audio {}Hz, usb_audio={}, iso_pkts={}, underruns={}, iso_resets={}, skips={}, heap free {}, pace {}\r\n",
+                        frames,
+                        m.cycles(),
+                        m.cycles() as f64 / 1e7,
+                        secs,
+                        m.cpu.pc,
+                        m.bus.fdc.sectors_read,
+                        m.bus.opm.keyon_count,
+                        m.bus.adpcm.bytes_played,
+                        AUDIO_HZ,
+                        usb_composite::USB_AUDIO_STREAMING.load(Ordering::Relaxed) as u8,
+                        usb_composite::USB_ISO_PACKETS.load(Ordering::Relaxed),
+                        usb_composite::USB_ISO_UNDERRUNS.load(Ordering::Relaxed),
+                        usb_composite::USB_ISO_RESETS.load(Ordering::Relaxed),
+                        CORE1_AUDIO_SKIPS.load(Ordering::Relaxed),
+                        esp_alloc::HEAP.free(),
+                        if pace_10mhz { "10MHz" } else { "MAX" }
+                    ));
+                }
+                Command::TogglePace => {
+                    pace_10mhz = !pace_10mhz;
+                    pace_origin_time = Instant::now();
+                    pace_origin_cycles = m.cycles();
+                    say(if pace_10mhz {
+                        "\r\n[speed] 10 MHz cap ON (Ctrl+] p for max)\r\n"
+                    } else {
+                        "\r\n[speed] full speed / MAX (Ctrl+] p for 10 MHz)\r\n"
+                    });
+                }
+                Command::Rotate => {
+                    rotate180 = !rotate180;
+                    critical_section::with(|cs| {
+                        if let Some(pkt) = DISPLAY_PKT.borrow(cs).borrow_mut().as_mut() {
+                            pkt.video.update_from_bus(&m.bus);
+                            pkt.view = view;
+                            pkt.rotate180 = rotate180;
+                        }
+                    });
+                    NEED_SNAPSHOT.store(false, Ordering::Release);
+                    FORCE_DRAW.store(true, Ordering::Release);
+                }
+                Command::Reset => {
+                    m.reset();
+                    critical_section::with(|cs| {
+                        if let Some(h) = AUDIO_HANDOFF.borrow(cs).borrow_mut().as_mut() {
+                            h.reset_gen = h.reset_gen.wrapping_add(1);
+                            h.target_cycle = m.cycles();
+                            h.opm_events.clear();
+                            h.adpcm_events.clear();
+                        }
+                    });
+                    AUDIO_HANDOFF_READY.store(true, Ordering::Release);
+                    // Measure again from the reset (`bench:` comes 1500 frames later).
+                    frames = 0;
+                    prof = None;
+                    pace_origin_time = Instant::now();
+                    pace_origin_cycles = m.cycles();
+                }
+                Command::Bootloader => {
+                    say("\r\n[boot] Entering ROM download mode (0x303a:0x1001)...\r\n");
+                    Delay::new().delay_millis(150);
+                    usb_composite::enter_download_mode();
+                }
+                Command::TestTone => {
+                    let on = !usb_composite::USB_TEST_TONE.load(Ordering::Relaxed);
+                    usb_composite::USB_TEST_TONE.store(on, Ordering::Relaxed);
+                    say(if on {
+                        "\r\n[audio] 500 Hz test tone ON (Ctrl+] a for X68000 audio)\r\n"
+                    } else {
+                        "\r\n[audio] X68000 live audio ON (Ctrl+] a for 500 Hz test tone)\r\n"
+                    });
+                }
+                Command::Help => say(terminal::HELP),
+            }
+        }
+
+        let t_run = Instant::now();
+        m.run_frame(2_000_000);
+        let run_us = t_run.elapsed().as_micros();
+        let t_aud = Instant::now();
+        let now_cyc = m.cycles();
+        m.bus.sync_adpcm(now_cyc);
+        critical_section::with(|cs| {
+            if let Some(h) = AUDIO_HANDOFF.borrow(cs).borrow_mut().as_mut() {
+                h.target_cycle = now_cyc;
+                for ev in m.bus.opm.reg_events.drain(..) {
+                    if h.opm_events.len() < 2048 {
+                        h.opm_events.push(ev);
+                    }
+                }
+                for ev in m.bus.adpcm.pcm_events.drain(..) {
+                    if h.adpcm_events.len() < 4096 {
+                        h.adpcm_events.push(ev);
+                    }
+                }
+            } else {
+                m.bus.opm.reg_events.clear();
+                m.bus.adpcm.pcm_events.clear();
+            }
+        });
+        AUDIO_HANDOFF_READY.store(true, Ordering::Release);
+        let audio_us = t_aud.elapsed().as_micros();
+        frames += 1;
+        if let Some(p) = prof.as_mut() {
+            p.run_us += run_us;
+            p.audio_us += audio_us;
+        }
+
+        let cur_size = render::screen_size(&m.bus);
+        if cur_size != last_screen_size {
+            last_screen_size = cur_size;
+            view = if cur_size.0 <= 512 { View::Fit } else { View::Crop { x: 0, y: 272 } };
+            FORCE_DRAW.store(true, Ordering::Release);
+        }
+
+        if NEED_SNAPSHOT.load(Ordering::Acquire) {
+            let t_draw = Instant::now();
+            critical_section::with(|cs| {
+                if let Some(pkt) = DISPLAY_PKT.borrow(cs).borrow_mut().as_mut() {
+                    pkt.video.update_from_bus(&m.bus);
+                    pkt.view = view;
+                    pkt.rotate180 = rotate180;
+                }
+            });
+            NEED_SNAPSHOT.store(false, Ordering::Release);
+            let draw_us = t_draw.elapsed().as_micros();
+            if let Some(p) = prof.as_mut() {
+                p.draw_us += draw_us;
+                p.draw_count += 1;
+            }
+        }
+
+        if let Some(p) = prof.as_mut() {
+            let cur = extmem::CacheSnap::read();
+            p.cache.add_delta(p.last_cache, cur);
+            p.last_cache = cur;
+        }
+
+        if pace_10mhz {
+            // Real X68000 = 10 MHz = 10 cycles per microsecond.
+            let emu_us = m.cycles().saturating_sub(pace_origin_cycles) / 10;
+            let real_us = pace_origin_time.elapsed().as_micros();
+            if emu_us > real_us {
+                let wait_us = (emu_us - real_us).min(50_000);
+                pace_delay.delay_micros(wait_us as u32);
+                if let Some(p) = prof.as_mut() {
+                    p.wait_us += wait_us;
+                }
+            } else if real_us > emu_us + 30_000 {
+                // Fell behind (e.g. after boot/probes/stats): re-anchor so we don't burst-catch-up.
+                pace_origin_time = Instant::now();
+                pace_origin_cycles = m.cycles();
+            }
+        }
+
+        // Speed under the same condition as `x68k-pc --bench`: frames
+        // 900..1500 after power on or Ctrl+] r (Human68k waiting at A>),
+        // screen updates included.
+        if frames == 900 || frames == 3600 || frames == 4800 || frames == 6900 {
+            CORE1_AUDIO_PEAK.store(0, Ordering::Relaxed);
+            prof = Some(ProfState {
+                start: Instant::now(),
+                start_cycles: m.cycles(),
+                start_wakeups: m.bus.stats.event_wakeups,
+                start_c1_draws: CORE1_DRAWS.load(Ordering::Relaxed),
+                start_c1_draw_ms: CORE1_DRAW_MS_TOTAL.load(Ordering::Relaxed),
+                start_opm_keyons: m.bus.opm.keyon_count,
+                start_adpcm_bytes: m.bus.adpcm.bytes_played,
+                start_audio_samples: CORE1_AUDIO_SAMPLES.load(Ordering::Relaxed),
+                run_us: 0,
+                audio_us: 0,
+                draw_us: 0,
+                wait_us: 0,
+                draw_count: 0,
+                last_cache: extmem::CacheSnap::read(),
+                cache: extmem::CacheAcc::default(),
+            });
+        }
+        if frames == 1500 {
+            if let Some(p) = prof.take() {
+                let total_us = p.start.elapsed().as_micros();
+                let ms = (total_us / 1000).max(1);
+                let cyc = (m.cycles() - p.start_cycles).max(1);
+                let khz = cyc * 1000 / ms / 1000;
+                // The last line of the text screen shows whether A> is there.
+                let text = render::scrape_text(&m.bus, 96, 32);
+                let last = text.iter().rev().find(|l| !l.is_empty()).cloned().unwrap_or_default();
+                info!(
+                    "bench: frames 900-1500, {} cycles in {} ms => {} kHz ({}% of 10 MHz), pace={}, LCD {} MHz, audio {} Hz, last text line \"{}\"",
+                    cyc,
+                    ms,
+                    khz,
+                    khz / 100,
+                    if pace_10mhz { "10MHz" } else { "MAX" },
+                    LCD_MHZ,
+                    AUDIO_HZ,
+                    last.trim_end()
+                );
+
+                let other_us = total_us.saturating_sub(p.run_us + p.audio_us + p.draw_us + p.wait_us);
+                let total_ns_x10 = total_us.saturating_mul(10_000) / cyc;
+                let run_ns_x10 = p.run_us.saturating_mul(10_000) / cyc;
+                let aud_ns_x10 = p.audio_us.saturating_mul(10_000) / cyc;
+                let draw_ns_x10 = p.draw_us.saturating_mul(10_000) / cyc;
+                let wait_ns_x10 = p.wait_us.saturating_mul(10_000) / cyc;
+                let other_ns_x10 = other_us.saturating_mul(10_000) / cyc;
+                let c1_draws = CORE1_DRAWS.load(Ordering::Relaxed).wrapping_sub(p.start_c1_draws);
+                let c1_ms = CORE1_DRAW_MS_TOTAL.load(Ordering::Relaxed).wrapping_sub(p.start_c1_draw_ms);
+                let c1_avg_ms = if c1_draws > 0 { c1_ms / c1_draws } else { 0 };
+                let (run_p, run_f) = pct_x100(p.run_us, total_us);
+                let (aud_p, aud_f) = pct_x100(p.audio_us, total_us);
+                let (draw_p, draw_f) = pct_x100(p.draw_us, total_us);
+                let (wait_p, wait_f) = pct_x100(p.wait_us, total_us);
+                let (oth_p, oth_f) = pct_x100(other_us, total_us);
+                info!(
+                    "prof: total={}.{} ns/c ({} kHz) | run={}.{} ns/c ({}.{:02}%) | audio={}.{} ns/c ({}.{:02}%) | handoff={}.{} ns/c ({}.{:02}%, {}x) | c1={}x/{}ms | wait={}.{} ns/c ({}.{:02}%) | other={}.{} ns/c ({}.{:02}%)",
+                    total_ns_x10 / 10, total_ns_x10 % 10, khz,
+                    run_ns_x10 / 10, run_ns_x10 % 10, run_p, run_f,
+                    aud_ns_x10 / 10, aud_ns_x10 % 10, aud_p, aud_f,
+                    draw_ns_x10 / 10, draw_ns_x10 % 10, draw_p, draw_f, p.draw_count,
+                    c1_draws, c1_avg_ms,
+                    wait_ns_x10 / 10, wait_ns_x10 % 10, wait_p, wait_f,
+                    other_ns_x10 / 10, other_ns_x10 % 10, oth_p, oth_f
+                );
+
+                let wakeups = m.bus.stats.event_wakeups - p.start_wakeups;
+                let cyc_per_w = cyc / wakeups.max(1);
+                if m.bus.fdc.next_event() == u64::MAX {
+                    let t4 = Instant::now();
+                    let (c4, _w4) = m.bench_empty_cpu::<4>(PROF_EMPTY_FRAMES);
+                    let us4 = t4.elapsed().as_micros().max(1);
+                    let khz4 = c4.saturating_mul(1000) / us4;
+                    let ns4_x10 = us4.saturating_mul(10_000) / c4.max(1);
+                    let exec4_x10 = run_ns_x10.saturating_sub(ns4_x10);
+                    let (e4_p, e4_f) = pct_x100(exec4_x10, total_ns_x10.max(1));
+
+                    let ta = Instant::now();
+                    let (ca, _wa) = m.bench_empty_cpu::<PROF_AVG_CYC>(PROF_EMPTY_FRAMES);
+                    let usa = ta.elapsed().as_micros().max(1);
+                    let khza = ca.saturating_mul(1000) / usa;
+                    let nsa_x10 = usa.saturating_mul(10_000) / ca.max(1);
+                    let execa_x10 = run_ns_x10.saturating_sub(nsa_x10);
+                    let (ea_p, ea_f) = pct_x100(execa_x10, total_ns_x10.max(1));
+
+                    info!(
+                        "prof: w={} ({} c/w) | empty(4c)={} kHz ({}.{} ns/c) exec={}.{} ({}.{:02}%) | empty({}c)={} kHz ({}.{} ns/c) exec={}.{} ({}.{:02}%)",
+                        wakeups, cyc_per_w,
+                        khz4, ns4_x10 / 10, ns4_x10 % 10, exec4_x10 / 10, exec4_x10 % 10, e4_p, e4_f,
+                        PROF_AVG_CYC, khza, nsa_x10 / 10, nsa_x10 % 10, execa_x10 / 10, execa_x10 % 10, ea_p, ea_f
+                    );
+                } else {
+                    info!("prof: w={} ({} c/w) | empty probes skipped (FDC active)", wakeups, cyc_per_w);
+                }
+
+                let (ic_ctrl, dc_ctrl, misc_ctrl) = extmem::ctrl_regs();
+                info!(
+                    "prof: cache ICACHE_CTRL=0x{:08x} DCACHE_CTRL=0x{:08x} MISC=0x{:08x}",
+                    ic_ctrl, dc_ctrl, misc_ctrl
+                );
+                let (im_p, im_f) = pct_x100(p.cache.ibus_miss, p.cache.ibus_cnt);
+                let (dm_p, dm_f) = pct_x100(p.cache.dbus_spiram_miss, p.cache.dbus_cnt);
+                info!(
+                    "prof: ibus miss={}/{} ({}.{:02}%) | dbus spiram miss={}/{} ({}.{:02}%) | dbus flash miss={}",
+                    p.cache.ibus_miss, p.cache.ibus_cnt, im_p, im_f,
+                    p.cache.dbus_spiram_miss, p.cache.dbus_cnt, dm_p, dm_f,
+                    p.cache.dbus_flash_miss
+                );
+                log_ptrs(m);
+                // Re-anchor after the blocking empty-CPU probes so pacing doesn't burst-catch-up.
+                pace_origin_time = Instant::now();
+                pace_origin_cycles = m.cycles();
+            }
+        }
+        if frames == 4200 {
+            if let Some(p) = prof.take() {
+                log_bench_window("bench2", "prof2", "3600-4200", &m, p, pace_10mhz);
+            }
+        }
+        if frames == 5400 {
+            if let Some(p) = prof.take() {
+                log_bench_window("bench3", "prof3", "4800-5400", &m, p, pace_10mhz);
+            }
+        }
+        if frames == 7500 {
+            if let Some(p) = prof.take() {
+                log_bench_window("bench4", "prof4", "6900-7500", &m, p, pace_10mhz);
+            }
+        }
+        if stat_time.elapsed() >= Duration::from_secs(5) {
+            let ms = stat_time.elapsed().as_millis();
+            let cyc = m.cycles() - stat_cycles;
+            debug!("frames {} pc {:06X} speed {} kHz", frames, m.cpu.pc, cyc / ms.max(1));
+            stat_time = Instant::now();
+            stat_cycles = m.cycles();
+        }
+    }
+}

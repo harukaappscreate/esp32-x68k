@@ -1,0 +1,8 @@
+# ESP32-S3 N16R8 (16 MB flash).
+# The "x68k" partition holds a FAT16 volume (MBR + FAT16) with IPLROM.DAT,
+# CGROM.DAT and floppy images, made by tools/make_flashfs.py.
+# Name,    Type, SubType, Offset,   Size,     Flags
+nvs,       data, nvs,     0x9000,   0x6000,
+phy_init,  data, phy,     0xf000,   0x1000,
+factory,   app,  factory, 0x10000,  0x300000,
+x68k,      data, fat,     0x310000, 0xCF0000,

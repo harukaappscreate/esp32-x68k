@@ -1,0 +1,12 @@
+[package]
+name = "x68k-pc"
+description = "PC frontend for the X68000 emulator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+m68k = { path = "../m68k" }
+x68k-core = { path = "../x68k-core" }
+x68k-frontend = { path = "../x68k-frontend" }

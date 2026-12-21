@@ -1,0 +1,21 @@
+[package]
+name = "m68k"
+description = "MC68000 CPU core (no_std)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[features]
+# Count bus cycles inside each instruction so that the cycle count of an
+# address/bus error exception matches the real chip. Only the test runner
+# needs it; it costs an add on every memory access.
+ae-timing = []
+
+[dependencies]
+
+[dev-dependencies]
+
+[[example]]
+name = "sst"
+required-features = ["ae-timing"]
