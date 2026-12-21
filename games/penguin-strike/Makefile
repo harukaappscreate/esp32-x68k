@@ -12,6 +12,9 @@ CFLAGS = -m68000 -mstrict-align -fno-store-merging -O2 -fomit-frame-pointer -ffr
          -Isrc -Ibuild
 ASFLAGS = -m68000
 
+# build/ is not in the repository (git keeps no empty folders).
+$(shell mkdir -p build)
+
 OBJS = build/crt0.o build/lib68k.o build/libc.o build/main.o build/sound.o build/gfx.o \
        build/assets.o build/music.o
 
