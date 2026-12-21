@@ -10,7 +10,7 @@ Copyright (c) 2026 haruka_apps
 
 ## X68000 の ROM・OS について
 
-**このリポジトリには X68000 の ROM も OS もディスクイメージも含みません。** 使う人が自分で用意して `roms/` に置きます（`roms/` は `.gitignore` で除外しています）。
+**このリポジトリには X68000 の ROM も OS も含みません。ディスクイメージも、このプロジェクトで作ったゲーム `games/penguin-strike/PENGUIN.XDF`（中身はそのゲームだけ、MIT）を除いて含みません。** ROM・OS は使う人が自分で用意して `roms/` に置きます（`roms/` は `.gitignore` で除外しています）。
 
 | ファイル | 内容 | 入手 |
 |---|---|---|
@@ -43,6 +43,10 @@ Copyright (c) 2026 haruka_apps
 - 公式ページに載っている sha256 は `6d8169ef89654fd7986b65eecfb5444dc496ac8e2f888b385a6b531ea3ef2146`。確認に使ったファイルと一致した。
 - 権利表記: プログラム・グラフィック ©1995 1998 FAMIBE NO YOSSHIN、サウンド ©1995 1998 LOSER KASHIWAGI。
 - 公式ページには再配布の条件が書かれていない。そのため本プロジェクトでは再配布せず、使う人がそれぞれ公式ページから入手する形にしています。
+
+### 自作ゲーム『PENGUIN STRIKE』について
+
+`games/penguin-strike/` のプログラム・絵・曲・効果音・ディスクイメージ `PENGUIN.XDF` は、すべてこのプロジェクトで作ったもので、MIT ライセンスです。IPL-ROM の中身は解析しておらず、公開されている IOCS の呼び出し方だけを使っています。IOCS コールの番号は PROJECT C Library の `iocs.h`（パブリックドメイン）を参照しました。書き込み用イメージ `penguin_fs.img` は IPL-ROM を含むため除外しています。
 
 ### CGROM について
 
