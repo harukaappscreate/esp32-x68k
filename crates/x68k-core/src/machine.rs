@@ -86,6 +86,14 @@ impl Machine {
         }
     }
 
+    /// The image in a drive.
+    pub fn floppy(&mut self, drive: usize) -> Option<&mut dyn DiskImage> {
+        match self.bus.fdc.drives[drive & 3].disk.as_mut() {
+            Some(f) => Some(&mut *f.image),
+            None => None,
+        }
+    }
+
     pub fn eject_floppy(&mut self, drive: usize) -> Option<Box<dyn DiskImage>> {
         let f = self.bus.fdc.eject(drive & 3);
         self.bus.update_irq();
@@ -96,6 +104,11 @@ impl Machine {
     pub fn key(&mut self, code: u8, pressed: bool) {
         self.bus.keyboard.key(code, pressed);
         self.bus.slice_limit = 0;
+    }
+
+    /// Joystick state: `port` 0 or 1, `pressed` = `misc::JOY_*` bits.
+    pub fn set_joy(&mut self, port: usize, pressed: u8) {
+        self.bus.ppi.set_joy(port, pressed);
     }
 
     /// Run until the CPU cycle count reaches `target`.
@@ -132,68 +145,11 @@ impl Machine {
         let now = self.cpu.cycles;
         self.bus.process_events(now);
         self.cpu.set_ipl(self.bus.ipl);
-        self.bus.slice_base = now;
-        self.bus.now = now;
+        m68k::Bus::set_time(&mut self.bus, now);
         self.cpu.step(&mut self.bus)
     }
 
     pub fn cycles(&self) -> u64 {
         self.cpu.cycles
-    }
-
-    /// Non-destructive empty-CPU floor probe mirroring `run_frame` / `run_until`,
-    /// returning `(cycles_delta, wakeups_delta)` over `frames` frames.
-    #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
-    pub fn bench_empty_cpu<const STEP: u64>(&mut self, frames: u32) -> (u64, u64) {
-        let saved_cpu = self.cpu.clone();
-        let saved_crtc = self.bus.crtc.clone();
-        let saved_mfp = self.bus.mfp.clone();
-        let saved_opm = self.bus.opm.clone();
-        let saved_adpcm = self.bus.adpcm.clone();
-        let saved_keyboard = self.bus.keyboard.clone();
-        let saved_ioc = self.bus.ioc.clone();
-        let saved_now = self.bus.now;
-        let saved_slice_base = self.bus.slice_base;
-        let saved_slice_limit = self.bus.slice_limit;
-        let saved_ipl = self.bus.ipl;
-        let saved_frame_ready = self.bus.frame_ready;
-        let saved_wakeups = self.bus.stats.event_wakeups;
-
-        let c0 = self.cpu.cycles;
-        let w0 = self.bus.stats.event_wakeups;
-        for _ in 0..frames {
-            self.bus.frame_ready = false;
-            let limit = self.cpu.cycles + 2_000_000;
-            while !self.bus.frame_ready && self.cpu.cycles < limit {
-                let step = self.bus.next_event().saturating_sub(self.cpu.cycles).clamp(1, 1_000_000);
-                let target = (self.cpu.cycles + step).min(limit);
-                loop {
-                    let now = self.cpu.cycles;
-                    if now >= target {
-                        break;
-                    }
-                    self.bus.process_events(now);
-                    self.cpu.set_ipl(self.bus.ipl);
-                    let next = self.bus.next_event().min(target).max(now + 1);
-                    self.cpu.run_empty::<STEP, _>(&mut self.bus, next);
-                }
-            }
-        }
-        let res = (self.cpu.cycles - c0, self.bus.stats.event_wakeups - w0);
-
-        self.cpu = saved_cpu;
-        self.bus.crtc = saved_crtc;
-        self.bus.mfp = saved_mfp;
-        self.bus.opm = saved_opm;
-        self.bus.adpcm = saved_adpcm;
-        self.bus.keyboard = saved_keyboard;
-        self.bus.ioc = saved_ioc;
-        self.bus.now = saved_now;
-        self.bus.slice_base = saved_slice_base;
-        self.bus.slice_limit = saved_slice_limit;
-        self.bus.ipl = saved_ipl;
-        self.bus.frame_ready = saved_frame_ready;
-        self.bus.stats.event_wakeups = saved_wakeups;
-        res
     }
 }

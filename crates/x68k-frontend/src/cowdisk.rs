@@ -1,17 +1,20 @@
 //! A floppy image read from a FAT16 volume (in flash), with written blocks
-//! kept in RAM (copy-on-write). Writes are lost at power off; saving them
-//! comes with the USB mass storage in stage 4.
+//! kept in RAM (copy-on-write). They are lost at power off unless `save`
+//! writes them into the file.
 //!
 //! Copyright (c) 2026 haruka_apps. MIT License.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
+use alloc::vec::Vec;
 use core::cell::RefCell;
 use flashfs::{File, Storage};
 use x68k_core::disk::DiskImage;
 
 const BLOCK: usize = 1024;
+/// Most blocks written in one go by `save`.
+const RUN: u32 = 64;
 
 pub struct CowDisk<S: Storage> {
     storage: Rc<RefCell<S>>,
@@ -24,7 +27,7 @@ impl<S: Storage> CowDisk<S> {
         CowDisk { storage, file, overlay: BTreeMap::new() }
     }
 
-    /// Number of 1 KB blocks written since start.
+    /// Number of 1 KB blocks kept in RAM.
     pub fn dirty_blocks(&self) -> usize {
         self.overlay.len()
     }
@@ -89,6 +92,29 @@ impl<S: Storage> DiskImage for CowDisk<S> {
             b[within..within + n].copy_from_slice(&data[done..done + n]);
             pos += n;
             done += n;
+        }
+        true
+    }
+
+    fn unsaved(&self) -> usize {
+        self.overlay.len() * BLOCK
+    }
+
+    fn save(&mut self) -> bool {
+        // Neighbouring blocks together: they share flash sectors.
+        while let Some((&first, _)) = self.overlay.first_key_value() {
+            let mut data = Vec::new();
+            let mut end = first;
+            while let (Some(b), true) = (self.overlay.get(&end), end - first < RUN) {
+                data.extend_from_slice(&b[..]);
+                end += 1;
+            }
+            let start = first as usize * BLOCK;
+            data.truncate(self.len() - start);
+            if !self.file.write_at(&mut *self.storage.borrow_mut(), start as u32, &data) {
+                return false;
+            }
+            self.overlay = self.overlay.split_off(&end);
         }
         true
     }

@@ -20,12 +20,16 @@ struct Args {
     text: bool,
     keys: Option<String>,
     key_start: u64,
+    /// (frame, port, JOY_* bits), sorted by frame.
+    joy: Vec<(u64, usize, u8)>,
     trace_iocs: bool,
     stats: bool,
     ram_mb: u32,
     until_text: Option<String>,
     bench: bool,
     profile: bool,
+    /// Profile these frames (from, to) instead of the standard window.
+    profile_frames: Option<(u64, u64)>,
     lcd_png: Option<String>,
     wav: Option<String>,
     wav_start: u64,
@@ -36,12 +40,32 @@ fn usage() -> ! {
         "usage: x68k-pc --rom IPLROM.DAT [--cgrom CGROM.DAT] [--fd0 DISK.XDF] [--fd1 DISK.XDF]\n\
          \x20              [--frames N] [--png out.png] [--text] [--keys STR] [--key-start FRAME]\n\
          \x20              [--until-text STR] [--trace-iocs] [--stats] [--ram MB] [--bench] [--profile]\n\
+         \x20              [--profile-frames FROM:TO]  (instruction and memory mix of those frames)\n\
+         \x20              [--joy FRAME:PORT:BITS,...]  (joystick state from that frame on; bits in hex:\n\
+         \x20               01 up, 02 down, 04 left, 08 right, 20 A, 40 B)\n\
          \x20              [--lcd-png PREFIX]  (PREFIX_fit.png / PREFIX_crop.png: what a 320x240 panel shows)\n\
          \x20              [--wav out.wav] [--wav-start FRAME]  (48 kHz stereo 16-bit PCM)\n\n\
          --bench: boot 900 frames (Human68k reaches A> at about frame 540), then\n\
          \x20        time 600 frames at the prompt. Same condition as on the ESP32."
     );
     std::process::exit(2)
+}
+
+/// "900:1:20,910:1:00" -> joystick states by frame.
+fn parse_joy(v: &str) -> Option<Vec<(u64, usize, u8)>> {
+    let mut out = Vec::new();
+    for item in v.split(',') {
+        let p: Vec<&str> = item.split(':').collect();
+        let [frame, port, bits] = p[..] else { return None };
+        let port = match port {
+            "1" => 0,
+            "2" => 1,
+            _ => return None,
+        };
+        out.push((frame.parse().ok()?, port, u8::from_str_radix(bits, 16).ok()?));
+    }
+    out.sort_by_key(|e| e.0);
+    Some(out)
 }
 
 fn parse_args() -> Args {
@@ -54,12 +78,14 @@ fn parse_args() -> Args {
         text: false,
         keys: None,
         key_start: 0,
+        joy: Vec::new(),
         trace_iocs: false,
         stats: false,
         ram_mb: 2,
         until_text: None,
         bench: false,
         profile: false,
+        profile_frames: None,
         lcd_png: None,
         wav: None,
         wav_start: 0,
@@ -76,12 +102,18 @@ fn parse_args() -> Args {
             "--png" => a.png = Some(val()),
             "--text" => a.text = true,
             "--keys" => a.keys = Some(val().replace("\\n", "\n")),
+            "--joy" => a.joy = parse_joy(&val()).unwrap_or_else(|| usage()),
             "--key-start" => a.key_start = val().parse().unwrap_or_else(|_| usage()),
             "--until-text" => a.until_text = Some(val()),
             "--trace-iocs" => a.trace_iocs = true,
             "--stats" => a.stats = true,
             "--bench" => a.bench = true,
             "--profile" => a.profile = true,
+            "--profile-frames" => {
+                let v = val();
+                let range = v.split_once(':').and_then(|(f, t)| Some((f.parse().ok()?, t.parse().ok()?)));
+                a.profile_frames = Some(range.unwrap_or_else(|| usage()));
+            }
             "--lcd-png" => a.lcd_png = Some(val()),
             "--wav" => a.wav = Some(val()),
             "--wav-start" => a.wav_start = val().parse().unwrap_or_else(|_| usage()),
@@ -318,7 +350,7 @@ fn profile_window(m: &mut Machine, frames: u64) -> WindowProfile {
             let now = m.cpu.cycles;
             m.bus.process_events(now);
             m.cpu.set_ipl(m.bus.ipl);
-            m.bus.now = now;
+            m68k::Bus::set_time(&mut m.bus, now);
             let pc = m.cpu.pc & 0xFF_FFFF;
             if pc >= 0xFE0000 {
                 p.pc_rom += 1;
@@ -382,17 +414,19 @@ fn print_profile(label: &str, p: &WindowProfile) {
     }
 }
 
-fn profile(cfg: Config, rom: &[u8], cgrom: Option<&[u8]>, fd_paths: &[Option<String>; 2]) {
-    let make = || {
-        let mut m = Machine::new(cfg, rom, cgrom);
-        for (i, f) in fd_paths.iter().enumerate() {
-            if let Some(path) = f {
-                let data = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {}", path, e));
-                m.insert_floppy(i, Box::new(data), false);
-            }
+fn machine_with_disks(cfg: Config, rom: &[u8], cgrom: Option<&[u8]>, fd_paths: &[Option<String>; 2]) -> Machine {
+    let mut m = Machine::new(cfg, rom, cgrom);
+    for (i, f) in fd_paths.iter().enumerate() {
+        if let Some(path) = f {
+            let data = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {}", path, e));
+            m.insert_floppy(i, Box::new(data), false);
         }
-        m
-    };
+    }
+    m
+}
+
+fn profile(cfg: Config, rom: &[u8], cgrom: Option<&[u8]>, fd_paths: &[Option<String>; 2]) {
+    let make = || machine_with_disks(cfg, rom, cgrom, fd_paths);
 
     let mut m = make();
     let boot = profile_window(&mut m, 900);
@@ -455,6 +489,15 @@ fn main() {
     let rom = std::fs::read(&args.rom).unwrap_or_else(|e| panic!("{}: {}", args.rom, e));
     let cgrom = args.cgrom.as_ref().map(|p| std::fs::read(p).unwrap_or_else(|e| panic!("{}: {}", p, e)));
     let cfg = Config { ram_size: args.ram_mb * 1024 * 1024, date: host_date() };
+    if let Some((from, to)) = args.profile_frames {
+        let mut m = machine_with_disks(cfg, &rom, cgrom.as_deref(), &args.fd);
+        for _ in 0..from {
+            m.run_frame(2_000_000);
+        }
+        let p = profile_window(&mut m, to.saturating_sub(from));
+        print_profile(&format!("frames {from}..{to}"), &p);
+        return;
+    }
     if args.profile {
         profile(cfg, &rom, cgrom.as_deref(), &args.fd);
         return;
@@ -515,6 +558,9 @@ fn main() {
             m.run_frame(2_000_000);
         }
         frames += 1;
+        for &(_, port, bits) in args.joy.iter().filter(|e| e.0 == frames) {
+            m.set_joy(port, bits);
+        }
         if args.wav.is_some() {
             frame_pcm.clear();
             m.render_audio(&mut frame_pcm);

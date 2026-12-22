@@ -8,9 +8,11 @@ Copyright (c) 2026 haruka_apps
 - `firmware/esp32s3/patches/xtensa-lx-rt/`: `xtensa-lx-rt 0.23.0`（`MIT OR Apache-2.0`、esp-rs）に修正を加えたコピー（下の「ビルド時に取得するもの」を参照）。
 - `firmware/esp32s3/build.rs`: esp-generate のテンプレートが生成したもの（esp-generate は `MIT OR Apache-2.0`）。
 
+`firmware/esp32s3/src/messages.rs` の字の絵は、`tools/make_messages.py` で東雲フォント（パブリックドメイン）から作ったものです。
+
 ## X68000 の ROM・OS について
 
-**このリポジトリには X68000 の ROM も OS も含みません。ディスクイメージも、このプロジェクトで作ったゲーム `games/penguin-strike/PENGUIN.XDF`（中身はそのゲームだけ、MIT）を除いて含みません。** ROM・OS は使う人が自分で用意して `roms/` に置きます（`roms/` は `.gitignore` で除外しています）。
+**このリポジトリには X68000 の ROM も OS も含みません。ディスクイメージも、このプロジェクトで作った `games/penguin-strike/PENGUIN.XDF` と `games/bg-test/BGTEST.XDF`（中身はそれぞれのプログラムだけ、MIT）を除いて含みません。** ROM・OS は使う人が自分で用意して `roms/` に置きます（`roms/` は `.gitignore` で除外しています）。
 
 | ファイル | 内容 | 入手 |
 |---|---|---|
@@ -44,9 +46,9 @@ Copyright (c) 2026 haruka_apps
 - 権利表記: プログラム・グラフィック ©1995 1998 FAMIBE NO YOSSHIN、サウンド ©1995 1998 LOSER KASHIWAGI。
 - 公式ページには再配布の条件が書かれていない。そのため本プロジェクトでは再配布せず、使う人がそれぞれ公式ページから入手する形にしています。
 
-### 自作ゲーム『PENGUIN STRIKE』について
+### 自作ゲーム『PENGUIN STRIKE』と確認用ディスク『BG TEST』について
 
-`games/penguin-strike/` のプログラム・絵・曲・効果音・ディスクイメージ `PENGUIN.XDF` は、すべてこのプロジェクトで作ったもので、MIT ライセンスです。IPL-ROM の中身は解析しておらず、公開されている IOCS の呼び出し方だけを使っています。IOCS コールの番号は PROJECT C Library の `iocs.h`（パブリックドメイン）を参照しました。書き込み用イメージ `penguin_fs.img` は IPL-ROM を含むため除外しています。
+`games/penguin-strike/` と `games/bg-test/` のプログラム・絵・曲・効果音・ディスクイメージ（`PENGUIN.XDF`、`BGTEST.XDF`）は、すべてこのプロジェクトで作ったもので、MIT ライセンスです。IPL-ROM の中身は解析しておらず、公開されている IOCS の呼び出し方だけを使っています。IOCS コールの番号は PROJECT C Library の `iocs.h`（パブリックドメイン）を参照しました。書き込み用イメージ `penguin_fs.img`・`bgtest_fs.img` は IPL-ROM を含むため除外しています。
 
 ### CGROM について
 
@@ -57,7 +59,7 @@ CGROM（漢字フォント ROM）は無償公開の対象外です。`tools/make
 | 名前 | ライセンス | 使い方 |
 |---|---|---|
 | [SingleStepTests/m68000](https://github.com/SingleStepTests/m68000) | MIT | 68000 コアの命令単位テスト。`tools/fetch_sst.sh` で取得 |
-| [東雲フォント](http://openlab.ring.gr.jp/efont/shinonome/) | 実質パブリックドメイン | 使う人が取得して `tools/make_cgrom.py` で変換 |
+| [東雲フォント](http://openlab.ring.gr.jp/efont/shinonome/) | 実質パブリックドメイン | 使う人が取得して `tools/make_cgrom.py` で変換（液晶の案内文に使う字だけは、上のとおり同梱） |
 
 ## ビルド時に取得するもの（同梱しない）
 
@@ -66,7 +68,7 @@ ESP32-S3 用ファームウェア（`firmware/esp32s3`）は、ビルド時に�
 | 名前 | 用途 |
 |---|---|
 | esp-hal, esp-alloc, esp-println, esp-storage, esp-bootloader-esp-idf | ESP32-S3 のハードウェア制御・メモリ確保・ログ・フラッシュ・パーティション表 |
-| embassy-usb-driver | ネイティブ USB 複合デバイス（CDC-ACM + UAC 1.0）用ドライバトレイト |
+| embassy-usb-driver | ネイティブ USB（CDC-ACM + UAC 1.0、マスストレージ）用ドライバトレイト。PC でのテストにも使う |
 | log, critical-section | ログ、排他制御 |
 
 `firmware/esp32s3/patches/xtensa-lx-rt/` は、`xtensa-lx-rt 0.23.0`（`MIT OR Apache-2.0`、元は `esp-rs/esp-hal`、Copyright 2021 esp-rs）にパッチを当てたコピーです。ライセンス文は同じフォルダの `LICENSE-MIT` と `LICENSE-APACHE`（esp-hal のリポジトリ、crate 公開時のコミット `160b107` のもの）です。`rustc 1.100` で `Reset` 内の分割された `global_asm!` が並び替えられる不具合を回避するため、`Reset` を単一の `cfg_global_asm!` ブロックにまとめています。

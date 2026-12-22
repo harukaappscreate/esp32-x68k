@@ -1,0 +1,451 @@
+<!DOCTYPE html>
+<!--
+  Gamepad / keyboard page for the esp32-x68k firmware (ver 0.2.0 or later).
+  Copyright (c) 2026 haruka_apps. MIT License.
+
+  Reads gamepads (Gamepad API) and the keyboard, and sends their state to the
+  board over its USB serial port (Web Serial). Chrome / Edge on a computer.
+  Packets (see crates/x68k-frontend/src/terminal.rs):
+    RS 'J' port hh   joystick state, 1 = pressed: 01 up 02 down 04 left 08 right 20 A 40 B
+    RS 'K' hh s      X68000 key (scan code) pressed '1' / released '0'
+  No network access, no libraries.
+-->
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>esp32-x68k コントローラー</title>
+<style>
+  :root {
+    --case: #26282c; --panel: #303339; --line: #474b53; --ink: #ecebe6; --dim: #a9adb5;
+    --lamp: #ff5a3c; --ready: #63d471; --screen: #111315;
+    font-family: -apple-system, "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", sans-serif;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--case); color: var(--ink); line-height: 1.7; font-size: 16px; }
+  main { max-width: 860px; margin: 0 auto; padding: 24px 20px 48px; }
+  h1 { font-size: 22px; margin: 0; font-weight: 700; }
+  h2 { font-size: 16px; margin: 0 0 12px; font-weight: 700; }
+  p { margin: 0; }
+  .top { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: center; margin-bottom: 20px; }
+  .state { display: flex; align-items: center; gap: 8px; color: var(--dim); margin-right: auto; }
+  .lamp { width: 10px; height: 10px; border-radius: 50%; background: #5b5f67; flex: none; }
+  .on .lamp { background: var(--ready); }
+  .on { color: var(--ink); }
+  button, select {
+    font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line);
+    border-radius: 6px; padding: 7px 14px; cursor: pointer; min-height: 40px;
+  }
+  button:hover:not(:disabled), select:hover { border-color: var(--dim); }
+  button:disabled { opacity: .45; cursor: default; }
+  button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid var(--lamp); outline-offset: 2px; }
+  button.main { background: var(--lamp); border-color: var(--lamp); color: #1b0d08; font-weight: 700; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 18px; margin-bottom: 16px; }
+  section button, section select { background: var(--case); }
+  .pads { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; margin-bottom: 16px; }
+  .pads section { margin: 0; }
+  .name { color: var(--dim); font-size: 14px; overflow-wrap: anywhere; min-height: 1.7em; }
+  svg { display: block; width: 100%; max-width: 300px; margin: 8px auto 12px; }
+  svg .k { fill: var(--case); stroke: var(--line); stroke-width: 2; }
+  svg .k.p { fill: var(--lamp); stroke: var(--lamp); }
+  svg text { fill: var(--dim); font-size: 13px; text-anchor: middle; font-family: inherit; }
+  .map { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+  .map button { padding: 4px 6px; min-height: 36px; font-size: 14px; }
+  .undo { font-size: 14px; min-height: 36px; padding: 4px 12px; }
+  .map button.wait { border-color: var(--lamp); color: var(--lamp); }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .note { color: var(--dim); font-size: 14px; margin-top: 10px; }
+  label.check { display: flex; gap: 10px; align-items: center; cursor: pointer; }
+  input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--lamp); }
+  pre {
+    margin: 0; background: var(--screen); border-radius: 6px; padding: 12px; height: 240px; overflow: auto;
+    font: 13px/1.5 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere;
+  }
+  .head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 10px; }
+  .head h2 { margin: 0; }
+  .warn { border-color: var(--lamp); }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <div class="top">
+    <h1>esp32-x68k コントローラー</h1>
+    <div class="state" id="state" role="status"><span class="lamp"></span><span id="stateText">基板とつながっていません</span></div>
+    <button class="main" id="connect">基板とつなぐ</button>
+  </div>
+
+  <section class="warn" id="unsupported" hidden>
+    <p>このブラウザーでは基板とつなげません。パソコンの Google Chrome か Microsoft Edge で開いてください。</p>
+  </section>
+
+  <div class="pads" id="pads"></div>
+
+  <section>
+    <label class="check"><input type="checkbox" id="kbd" checked> このページで打ったキーを X68000 に送る</label>
+    <p class="note">キーは押している間ずっと押した状態になります。記号は日本語キーボードの位置です。</p>
+    <div class="row" style="margin-top:12px">
+      <label for="startKey">スタートボタン</label><select id="startKey"></select>
+      <label for="selectKey">セレクトボタン</label><select id="selectKey"></select>
+    </div>
+  </section>
+
+  <section>
+    <h2>本体の操作</h2>
+    <div class="row" id="commands"></div>
+  </section>
+
+  <section>
+    <div class="head"><h2>基板からの記録</h2><button id="copy">コピー</button></div>
+    <pre id="log" tabindex="0" aria-label="基板からの記録"></pre>
+    <p class="note">遊んでいる間は、このページを見える所に置いておいてください。ほかのタブで隠れると、パッドを読めなくなります。</p>
+  </section>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const RS = "\x1e";
+const JOY = { up: 0x01, down: 0x02, left: 0x04, right: 0x08, a: 0x20, b: 0x40 };
+const LABEL = { up: "上", down: "下", left: "左", right: "右", a: "A", b: "B" };
+const REPEAT_MS = 100;   // resend the state at least this often
+const STICK = 0.5;       // stick threshold
+
+/* ---- storage (only a convenience; may be unavailable) ---- */
+const store = {
+  get(k, d) { try { return JSON.parse(localStorage.getItem("x68pad." + k)) ?? d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem("x68pad." + k, JSON.stringify(v)); } catch { /* ignore */ } },
+};
+
+/* ---- X68000 scan codes by physical key position ---- */
+const KEY = (() => {
+  const m = {};
+  const put = (first, codes) => codes.forEach((c, i) => { if (c) m[c] = first + i; });
+  put(0x01, ["Escape", ..."1234567890".split("").map((d) => "Digit" + d), "Minus", "Equal", "IntlYen", "Backspace", "Tab"]);
+  put(0x11, [..."QWERTYUIOP".split("").map((c) => "Key" + c), "BracketLeft", "BracketRight", "Enter"]);
+  put(0x1E, [..."ASDFGHJKL".split("").map((c) => "Key" + c), "Semicolon", "Quote", "Backslash"]);
+  put(0x2A, [..."ZXCVBNM".split("").map((c) => "Key" + c), "Comma", "Period", "Slash", "IntlRo", "Space", "Home", "Delete",
+    "PageDown", "PageUp", "End", "ArrowLeft", "ArrowUp", "ArrowRight", "ArrowDown", "NumLock"]);
+  put(0x40, ["NumpadDivide", "NumpadMultiply", "NumpadSubtract", "Numpad7", "Numpad8", "Numpad9", "NumpadAdd",
+    "Numpad4", "Numpad5", "Numpad6", "NumpadEqual", "Numpad1", "Numpad2", "Numpad3", "NumpadEnter", "Numpad0",
+    "NumpadComma", "NumpadDecimal"]);
+  put(0x63, Array.from({ length: 10 }, (_, i) => "F" + (i + 1)));
+  Object.assign(m, { ShiftLeft: 0x70, ShiftRight: 0x70, ControlLeft: 0x71, ControlRight: 0x71,
+    AltLeft: 0x72, AltRight: 0x73, Insert: 0x5E, F11: 0x61, F12: 0x62, Help: 0x54 });
+  return m;
+})();
+const PAD_KEYS = { "スペース": 0x35, "リターン": 0x1D, "ESC": 0x01, "F1": 0x63, "使わない": 0 };
+
+const hex2 = (v) => (v & 0xFF).toString(16).toUpperCase().padStart(2, "0");
+const joyPacket = (port, bits) => RS + "J" + (port + 1) + hex2(bits);
+const keyPacket = (code, down) => RS + "K" + hex2(code) + (down ? "1" : "0");
+
+/* ---- serial port ---- */
+let port = null, writer = null, reader = null, wanted = false, out = "", writing = false;
+const encoder = new TextEncoder();
+
+function setState(on, text) {
+  $("state").classList.toggle("on", on);
+  $("stateText").textContent = text;
+  $("connect").textContent = on ? "切り離す" : "基板とつなぐ";
+  document.querySelectorAll("#commands button").forEach((b) => { b.disabled = !on; });
+}
+
+async function flush() {
+  if (writing) return;
+  writing = true;
+  try {
+    while (out && writer) {
+      const chunk = out;
+      out = "";
+      await writer.write(encoder.encode(chunk));
+    }
+  } catch { /* the read loop reports the disconnect */ }
+  writing = false;
+}
+function send(s) {
+  if (!writer) return;
+  out += s;
+  flush();
+}
+
+async function open(p) {
+  await p.open({ baudRate: 115200 });
+  port = p;
+  writer = p.writable.getWriter();
+  lastSent = [-1, -1];
+  setState(true, "基板とつながっています");
+  readLoop(p);
+}
+
+async function readLoop(p) {
+  const dec = new TextDecoder();
+  try {
+    reader = p.readable.getReader();
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      log(dec.decode(value, { stream: true }));
+    }
+  } catch { /* unplugged or reset */ }
+  try { reader.releaseLock(); } catch { /* already gone */ }
+  await close(wanted ? "基板が見えなくなりました。つながるのを待っています" : "基板とつながっていません");
+}
+
+async function close(text) {
+  if (!port) return;
+  const p = port;
+  port = null;
+  try { writer.releaseLock(); } catch { /* already gone */ }
+  writer = null; reader = null; out = "";
+  held.clear(); padKeys.fill(0);
+  try { await p.close(); } catch { /* already gone */ }
+  setState(false, text);
+}
+
+$("connect").addEventListener("click", async () => {
+  $("connect").blur();
+  if (port) {
+    wanted = false;
+    send(joyPacket(0, 0) + joyPacket(1, 0) + releaseKeys());
+    await flush();
+    try { await reader.cancel(); } catch { /* readLoop finishes the close */ }
+    return;
+  }
+  let p;
+  try {
+    p = await navigator.serial.requestPort({ filters: [{ usbVendorId: 0x303A }] });
+  } catch { return; }                       // the person closed the list
+  try {
+    wanted = true;
+    await open(p);
+  } catch {
+    wanted = false;
+    setState(false, "つなげませんでした。ほかのタブやソフトが使っていないか確かめてください");
+  }
+});
+
+/* ---- log ---- */
+const LOG_MAX = 60000;
+let logText = "";
+function log(s) {
+  const box = $("log");
+  const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
+  logText = (logText + s.replace(/\r/g, "")).slice(-LOG_MAX);
+  box.textContent = logText;
+  if (atEnd) box.scrollTop = box.scrollHeight;
+}
+$("copy").addEventListener("click", async () => {
+  $("copy").blur();
+  try {
+    await navigator.clipboard.writeText(logText);
+    $("copy").textContent = "コピーしました";
+  } catch {
+    getSelection().selectAllChildren($("log"));
+    $("copy").textContent = "⌘C でコピー";
+  }
+  setTimeout(() => { $("copy").textContent = "コピー"; }, 1800);
+});
+
+/* ---- emulator commands (Ctrl+] then a letter) ---- */
+[["画面の切り替え", "v"], ["上下の向き", "o"], ["色の調子", "c"], ["記録と速さを出す", "s"], ["実機の速さ / 全速力", "p"],
+ ["X68000 をリセット", "r", "X68000 をリセットします。よいですか？"],
+ ["次のフロッピーに入れ替え", "n", "次のフロッピーに入れ替えて、X68000 をリセットします。よいですか？"],
+ ["フロッピーの変更を保存", "w"],
+ ["USB ドライブにする", "u", "USB ドライブに切り替えます。X68000 は止まります。\nパソコンで「X68K」を取り出すと、X68000 に戻ります。よいですか？"],
+ ["書き込みモードにする", "b", "ファームウェアを書き込むためのモードにします。X68000 は止まります。よいですか？"]]
+  .forEach(([text, c, ask]) => {
+    const b = document.createElement("button");
+    b.textContent = text;
+    b.disabled = true;
+    b.addEventListener("click", () => {
+      b.blur();
+      if (ask && !confirm(ask)) return;
+      if (c === "b") wanted = false;
+      send("\x1d" + c);
+    });
+    $("commands").append(b);
+  });
+
+/* ---- keyboard ---- */
+const held = new Set();
+function releaseKeys() {
+  const s = [...held].map((c) => keyPacket(c, false)).join("");
+  held.clear();
+  return s;
+}
+const kbdOn = () => $("kbd").checked && writer && !(document.activeElement instanceof HTMLSelectElement);
+addEventListener("keydown", (e) => {
+  const code = KEY[e.code];
+  if (!code || e.metaKey || !kbdOn()) return;
+  e.preventDefault();
+  held.add(code);
+  send(keyPacket(code, true));              // key repeat sends the press again, like the real keyboard
+});
+addEventListener("keyup", (e) => {
+  const code = KEY[e.code];
+  if (!code || !held.has(code)) return;
+  e.preventDefault();
+  held.delete(code);
+  send(keyPacket(code, false));
+});
+// No keyup arrives while another window has the keyboard.
+addEventListener("blur", () => send(releaseKeys()));
+$("kbd").addEventListener("change", () => { $("kbd").blur(); send(releaseKeys()); });
+
+/* ---- gamepads ---- */
+const views = [0, 1].map((n) => {
+  const el = document.createElement("section");
+  el.innerHTML = `<h2>パッド ${n + 1}</h2><p class="name"></p>
+    <svg viewBox="0 0 300 130" role="img" aria-label="パッド ${n + 1} の押されているボタン">
+      <rect class="k" data-k="up" x="62" y="10" width="34" height="38" rx="5"/>
+      <rect class="k" data-k="down" x="62" y="82" width="34" height="38" rx="5"/>
+      <rect class="k" data-k="left" x="24" y="48" width="38" height="34" rx="5"/>
+      <rect class="k" data-k="right" x="96" y="48" width="38" height="34" rx="5"/>
+      <circle class="k" data-k="b" cx="196" cy="76" r="22"/><circle class="k" data-k="a" cx="252" cy="54" r="22"/>
+      <text x="196" y="116">B</text><text x="252" y="94">A</text>
+    </svg><div class="map"></div><div class="row" style="margin-top:8px"><button class="undo">割り当てを最初に戻す</button></div>`;
+  el.querySelector(".undo").addEventListener("click", (e) => {
+    e.target.blur();
+    delete custom[ids[n]];
+    store.set("map", custom);
+    capture = null;
+    drawMap(n);
+  });
+  const map = el.querySelector(".map");
+  for (const k of Object.keys(JOY)) {
+    const b = document.createElement("button");
+    b.dataset.k = k;
+    b.addEventListener("click", () => { b.blur(); capture = capture && capture.n === n && capture.k === k ? null : { n, k, rest: null }; drawMap(n); });
+    map.append(b);
+  }
+  if (n === 1) el.hidden = true;
+  $("pads").append(el);
+  return el;
+});
+let capture = null;                         // the button being assigned: {n, k, rest}
+let ids = ["", ""];
+const custom = store.get("map", {});        // {pad id: {up: "b12", a: "a1+", ...}}
+
+// Defaults: the "standard" layout, plus the hat axis many other pads use.
+// The right and top buttons are A, the bottom and left ones B, as in the
+// drawing (PlayStation: circle = A, cross = B). Xbox pads have the letters
+// printed the other way round, so there A and B follow the print.
+const DEFAULTS = { up: ["b12", "a1-"], down: ["b13", "a1+"], left: ["b14", "a0-"], right: ["b15", "a0+"],
+  a: ["b1", "b3", "b5"], b: ["b0", "b2", "b4"] };
+const XBOX = { ...DEFAULTS, a: ["b0", "b2", "b5"], b: ["b1", "b3", "b4"] };
+const defaults = (g) => (g.mapping !== "standard" ? NONSTD : /xbox|xinput|045e/i.test(g.id) ? XBOX : DEFAULTS);
+const NONSTD = { up: ["a1-"], down: ["a1+"], left: ["a0-"], right: ["a0+"], a: ["b0", "b2"], b: ["b1", "b3"] };
+const sources = (g, k) => (custom[g.id] && custom[g.id][k]) ? [custom[g.id][k]] : defaults(g)[k];
+const active = (g, s) => {
+  const i = parseInt(s.slice(1), 10);
+  if (s[0] === "b") return !!g.buttons[i] && g.buttons[i].pressed;
+  const v = g.axes[i] ?? 0;
+  return s.endsWith("-") ? v < -STICK : v > STICK && v <= 1.01;
+};
+function hat(g) {                           // axes[9]: 8 directions in steps of 2/7, above 1 = centre
+  if (g.mapping === "standard" || g.axes.length < 10) return 0;
+  const v = g.axes[9];
+  if (v === 0 || v < -1.01 || v > 1.01) return 0;
+  const { up, down, left, right } = JOY;
+  return [up, up | right, right, down | right, down, down | left, left, up | left][Math.round((v + 1) * 3.5)] || 0;
+}
+function readPad(g) {
+  let bits = hat(g);
+  for (const k of Object.keys(JOY)) if (sources(g, k).some((s) => active(g, s))) bits |= JOY[k];
+  // A real stick cannot point both ways at once.
+  if ((bits & 3) === 3) bits &= ~3;
+  if ((bits & 12) === 12) bits &= ~12;
+  return bits;
+}
+function drawMap(n) {
+  views[n].querySelectorAll(".map button").forEach((b) => {
+    const k = b.dataset.k, on = capture && capture.n === n && capture.k === k;
+    b.classList.toggle("wait", !!on);
+    b.textContent = on ? "ボタンを押す" : LABEL[k] + "を変える";
+    b.disabled = !ids[n];
+  });
+  views[n].querySelector(".undo").parentElement.hidden = !custom[ids[n]];
+}
+function doCapture(g) {
+  const now = [...g.buttons.map((b, i) => (b.pressed ? "b" + i : null)),
+    ...g.axes.map((v, i) => (Math.abs(v) > 0.7 && Math.abs(v) <= 1.01 ? "a" + i + (v < 0 ? "-" : "+") : null))].filter(Boolean);
+  if (!capture.rest) { capture.rest = now; return; }   // ignore what was already pressed (or resting triggers)
+  const hit = now.find((s) => !capture.rest.includes(s));
+  if (!hit) return;
+  (custom[g.id] ??= {})[capture.k] = hit;
+  store.set("map", custom);
+  const n = capture.n;
+  capture = null;
+  drawMap(n);
+}
+
+const choices = Object.keys(PAD_KEYS);
+for (const [id, def] of [["startKey", "スペース"], ["selectKey", "ESC"]]) {
+  $(id).append(...choices.map((t) => new Option(t)));
+  $(id).value = store.get(id, def);
+  if (!$(id).value) $(id).value = def;
+  $(id).addEventListener("change", () => { store.set(id, $(id).value); $(id).blur(); });
+}
+const padKeys = [0, 0];                     // X68000 key held by start / select
+let lastSent = [-1, -1], lastTime = 0, shown = [-1, -1];
+
+function tick() {
+  const pads = [...navigator.getGamepads()].filter((g) => g && g.connected).slice(0, 2);
+  const bits = [0, 0];
+  for (let n = 0; n < 2; n++) {
+    const g = pads[n], id = g ? g.id : "";
+    if (id !== ids[n]) {
+      ids[n] = id;
+      if (capture && capture.n === n) capture = null;
+      views[n].hidden = n === 1 && !g;
+      drawMap(n);
+      views[n].querySelector(".name").textContent = g ? g.id : "パッドをつないで、どれかボタンを押してください";
+    }
+    if (!g) continue;
+    if (capture && capture.n === n) doCapture(g);
+    else bits[n] = readPad(g);
+  }
+  let s = "";
+  const now = performance.now();
+  if (writer && (bits[0] !== lastSent[0] || bits[1] !== lastSent[1] || now - lastTime >= REPEAT_MS)) {
+    s = joyPacket(0, bits[0]) + joyPacket(1, bits[1]);
+    lastSent = bits.slice();
+    lastTime = now;
+  }
+  [["startKey", 9], ["selectKey", 8]].forEach(([id, b], i) => {
+    const down = pads.some((g) => g.mapping === "standard" && g.buttons[b] && g.buttons[b].pressed);
+    const want = down && writer ? PAD_KEYS[$(id).value] : 0;
+    if (want === padKeys[i]) return;
+    if (padKeys[i]) { s += keyPacket(padKeys[i], false); held.delete(padKeys[i]); }
+    if (want) { s += keyPacket(want, true); held.add(want); }
+    padKeys[i] = want;
+  });
+  if (s) send(s);
+  for (let n = 0; n < 2; n++) {
+    if (bits[n] === shown[n]) continue;
+    shown[n] = bits[n];
+    views[n].querySelectorAll("[data-k].k").forEach((el) => el.classList.toggle("p", !!(bits[n] & JOY[el.dataset.k])));
+  }
+}
+
+/* ---- start ---- */
+views.forEach((v) => { v.querySelector(".name").textContent = "パッドをつないで、どれかボタンを押してください"; });
+drawMap(0); drawMap(1);
+setState(false, "基板とつながっていません");
+if (!("serial" in navigator)) {
+  $("unsupported").hidden = false;
+  $("connect").disabled = true;
+} else {
+  // Come back by itself after a reset or when the cable is plugged in again.
+  navigator.serial.addEventListener("connect", async (e) => {
+    if (!wanted || port) return;
+    await new Promise((r) => setTimeout(r, 500));
+    try { await open(e.target); } catch { /* the button still works */ }
+  });
+}
+if (navigator.getGamepads) setInterval(tick, 4);
+</script>
+</body>
+</html>

@@ -1,7 +1,7 @@
 [package]
 name = "x68k-esp32s3"
 description = "X68000 emulator firmware for ESP32-S3 (N16R8) with an ILI9341 display"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 authors = ["haruka_apps"]
@@ -29,6 +29,7 @@ embassy-usb-driver = "0.2.2"
 m68k = { path = "../../crates/m68k" }
 x68k-core = { path = "../../crates/x68k-core" }
 flashfs = { path = "../../crates/flashfs" }
+usbdrive = { path = "../../crates/usbdrive" }
 x68k-frontend = { path = "../../crates/x68k-frontend" }
 
 [profile.dev]

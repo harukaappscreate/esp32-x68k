@@ -172,12 +172,10 @@ fn cdc_rx_push(bytes: &[u8]) {
 // ---------------------------------------------------------------------------
 // ROM download boot (easy re-flashing without holding buttons)
 
-/// Disconnect USB-OTG, return the USB PHY to USB-Serial-JTAG, set
-/// `RTC_CNTL_OPTION1.FORCE_DOWNLOAD_BOOT`, and software-reset into ROM loader.
-pub fn enter_download_mode() -> ! {
+/// Disconnect USB-OTG and return the USB PHY to USB-Serial-JTAG.
+pub fn leave_bus() {
     const OTG_DCTL: *mut u32 = 0x6008_0804 as *mut u32;
     const RTC_CNTL_USB_CONF: *mut u32 = 0x6000_8120 as *mut u32;
-    const RTC_CNTL_OPTION1: *mut u32 = 0x6000_812C as *mut u32;
 
     unsafe {
         // Soft-disconnect USB-OTG so macOS notices the unplug cleanly.
@@ -191,7 +189,16 @@ pub fn enter_download_mode() -> ! {
         // comes back on USB-Serial-JTAG (0x303a:0x1001).
         let usb_conf = RTC_CNTL_USB_CONF.read_volatile();
         RTC_CNTL_USB_CONF.write_volatile(usb_conf & !((1 << 19) | (1 << 20)));
+    }
+}
 
+/// Leave the USB bus, set `RTC_CNTL_OPTION1.FORCE_DOWNLOAD_BOOT`, and
+/// software-reset into the ROM loader.
+pub fn enter_download_mode() -> ! {
+    const RTC_CNTL_OPTION1: *mut u32 = 0x6000_812C as *mut u32;
+
+    leave_bus();
+    unsafe {
         // Force entry into ROM download mode on next reset.
         let opt1 = RTC_CNTL_OPTION1.read_volatile();
         RTC_CNTL_OPTION1.write_volatile(opt1 | 1);
@@ -204,6 +211,13 @@ pub fn enter_download_mode() -> ! {
 
 /// Internal static SRAM buffers for USB OUT packets and stereo PCM ring.
 static mut EP_OUT_BUF: [u8; 256] = [0; 256];
+
+/// Receive buffer for the USB driver. Only one USB device runs at a time
+/// (this one, or the one in `drive`); call this once.
+pub fn ep_out_buf() -> &'static mut [u8] {
+    unsafe { &mut *core::ptr::addr_of_mut!(EP_OUT_BUF) }
+}
+
 static mut PCM_BUF: [i16; PCM_CAP_FRAMES * 2] = [0; PCM_CAP_FRAMES * 2];
 
 pub struct PcmRing {
@@ -758,8 +772,7 @@ pub struct UsbComposite {
 
 impl UsbComposite {
     pub fn new(usb: Usb<'static>) -> Self {
-        let ep_out_buf: &'static mut [u8] = unsafe { &mut *core::ptr::addr_of_mut!(EP_OUT_BUF) };
-        let mut drv = Driver::new(usb, ep_out_buf, Config::default());
+        let mut drv = Driver::new(usb, ep_out_buf(), Config::default());
 
         let ep_cdc_int = drv
             .alloc_endpoint_in(EndpointType::Interrupt, Some(EndpointAddress::from(EP_CDC_INT)), 8, 255)

@@ -1,12 +1,13 @@
-//! Minimal read-only FAT16 reader for a flash partition.
+//! Minimal FAT16 reader for a flash partition, and writing to flash.
 //!
 //! Copyright (c) 2026 haruka_apps. MIT License.
 //!
 //! The partition holds an MBR with one FAT16 volume (made by
-//! `tools/make_flashfs.py`, or later written by a PC over USB mass storage).
-//! Only the root directory is read. A file is turned into a list of extents
+//! `tools/make_flashfs.py` or `flash::format`, and written by a PC over USB
+//! mass storage). Only the root directory is read. A file is turned into a list of extents
 //! (byte ranges of the partition), so that reading a file is a direct read
-//! from flash with no FAT walk per access.
+//! from flash with no FAT walk per access. Files can be changed in place
+//! (`File::write_at`), but not created or resized.
 
 #![no_std]
 
@@ -16,9 +17,15 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-/// Byte-addressed read access to the partition.
+pub mod flash;
+
+/// Byte-addressed access to the partition.
 pub trait Storage {
     fn read(&mut self, offset: u32, buf: &mut [u8]) -> bool;
+    /// Store `data` permanently. `false` if that is not possible.
+    fn write(&mut self, _offset: u32, _data: &[u8]) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,8 +37,10 @@ pub enum Error {
 
 #[derive(Debug, Clone)]
 pub struct DirEntry {
-    /// "NAME.EXT"
+    /// The long name if there is one, otherwise "NAME.EXT".
     pub name: String,
+    /// "NAME.EXT"
+    pub short: String,
     pub size: u32,
     pub first_cluster: u16,
 }
@@ -58,6 +67,11 @@ fn le16(b: &[u8], o: usize) -> u32 {
 }
 fn le32(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+
+/// Checksum of a short name, as stored in the long name entries.
+fn short_name_sum(name: &[u8]) -> u8 {
+    name.iter().fold(0u8, |s, &c| s.rotate_right(1).wrapping_add(c))
 }
 
 impl Volume {
@@ -113,21 +127,50 @@ impl Volume {
         })
     }
 
-    /// Files in the root directory (no volume labels, directories or LFN entries).
+    /// Files in the root directory (no volume labels or directories).
     pub fn list(&self, s: &mut dyn Storage) -> Result<Vec<DirEntry>, Error> {
         let mut out = Vec::new();
         let mut e = [0u8; 32];
+        // Long name collected from the entries before the short one, the
+        // checksum they carry, and the number the next of them must have.
+        let mut long = [0u16; 13 * 20];
+        let (mut sum, mut next) = (0u8, 0u8);
         for i in 0..self.root_entries {
             if !s.read(self.root_offset + i * 32, &mut e) {
                 return Err(Error::Io);
             }
             match e[0] {
                 0x00 => break,
-                0xE5 => continue,
+                0xE5 => {
+                    next = 0;
+                    continue;
+                }
                 _ => {}
             }
             let attr = e[11];
-            if attr == 0x0F || attr & 0x18 != 0 {
+            if attr == 0x0F {
+                let n = e[0] & 0x1F;
+                if e[0] & 0x40 != 0 && (1..=20).contains(&n) {
+                    long = [0; 13 * 20];
+                    sum = e[13];
+                } else if n == 0 || n != next || e[13] != sum {
+                    next = 0;
+                    continue;
+                }
+                next = n - 1;
+                let at = next as usize * 13;
+                for (k, o) in (1..11).step_by(2).chain((14..26).step_by(2)).chain([28, 30]).enumerate() {
+                    long[at + k] = le16(&e, o) as u16;
+                }
+                // Marks a complete name (0 also means "none", see below).
+                if next == 0 {
+                    next = 0xFF;
+                }
+                continue;
+            }
+            let complete = next == 0xFF && sum == short_name_sum(&e[..11]);
+            next = 0;
+            if attr & 0x18 != 0 {
                 continue;
             }
             let mut name = String::new();
@@ -140,13 +183,27 @@ impl Volume {
                     name.push(c as char);
                 }
             }
-            out.push(DirEntry { name, size: le32(&e, 28), first_cluster: le16(&e, 26) as u16 });
+            let short = name.clone();
+            if complete {
+                let end = long.iter().position(|&c| c == 0).unwrap_or(long.len());
+                name = String::from_utf16_lossy(&long[..end]);
+            } else {
+                // Short names in small letters are marked with two flags.
+                let ext = name.find('.').unwrap_or(name.len());
+                if e[12] & 0x08 != 0 {
+                    name[..ext].make_ascii_lowercase();
+                }
+                if e[12] & 0x10 != 0 {
+                    name[ext..].make_ascii_lowercase();
+                }
+            }
+            out.push(DirEntry { name, short, size: le32(&e, 28), first_cluster: le16(&e, 26) as u16 });
         }
         Ok(out)
     }
 
     pub fn find(&self, s: &mut dyn Storage, name: &str) -> Result<Option<DirEntry>, Error> {
-        Ok(self.list(s)?.into_iter().find(|e| e.name.eq_ignore_ascii_case(name)))
+        Ok(self.list(s)?.into_iter().find(|e| e.name.eq_ignore_ascii_case(name) || e.short.eq_ignore_ascii_case(name)))
     }
 
     /// The extents of a file, following its cluster chain.
@@ -189,28 +246,39 @@ impl File {
         Ok(File { size: e.size, extents: vol.extents(s, e)? })
     }
 
-    /// Read `buf.len()` bytes at file offset `off`.
-    pub fn read_at(&self, s: &mut dyn Storage, mut off: u32, mut buf: &mut [u8]) -> bool {
-        if off as u64 + buf.len() as u64 > self.size as u64 {
+    /// Call `f` with the partition offset and the range of the caller's
+    /// buffer for each contiguous piece of `len` bytes at file offset `off`.
+    fn pieces(&self, off: u32, len: usize, mut f: impl FnMut(u32, core::ops::Range<usize>) -> bool) -> bool {
+        if off as u64 + len as u64 > self.size as u64 {
             return false;
         }
         let mut base = 0u32;
+        let mut done = 0usize;
         for x in &self.extents {
-            if buf.is_empty() {
+            if done == len {
                 break;
             }
-            if off < base + x.len {
-                let within = off - base;
-                let n = ((x.len - within) as usize).min(buf.len());
-                let (head, tail) = buf.split_at_mut(n);
-                if !s.read(x.offset + within, head) {
+            let at = off + done as u32;
+            if at < base + x.len {
+                let within = at - base;
+                let n = ((x.len - within) as usize).min(len - done);
+                if !f(x.offset + within, done..done + n) {
                     return false;
                 }
-                buf = tail;
-                off += n as u32;
+                done += n;
             }
             base += x.len;
         }
-        buf.is_empty()
+        done == len
+    }
+
+    /// Read `buf.len()` bytes at file offset `off`.
+    pub fn read_at(&self, s: &mut dyn Storage, off: u32, buf: &mut [u8]) -> bool {
+        self.pieces(off, buf.len(), |at, r| s.read(at, &mut buf[r]))
+    }
+
+    /// Change `data.len()` bytes at file offset `off` permanently.
+    pub fn write_at(&self, s: &mut dyn Storage, off: u32, data: &[u8]) -> bool {
+        self.pieces(off, data.len(), |at, r| s.write(at, &data[r]))
     }
 }

@@ -16,6 +16,7 @@
 #![no_std]
 
 mod ea;
+mod idle;
 mod ops;
 
 pub use ea::Size;
@@ -65,6 +66,8 @@ pub trait Bus {
     fn start_slice(&mut self, base: u64, _span: u32) {
         self.set_time(base);
     }
+    /// `slice_limit` never exceeds the span given to `start_slice`.
+    const LIMIT_WITHIN_SLICE: bool = false;
     /// Remaining relative cycle limit for the current slice (0 forces exit).
     #[inline(always)]
     fn slice_limit(&self) -> u32 {
@@ -90,6 +93,16 @@ pub trait Bus {
     fn try_read_word_fast(&self, _addr: u32) -> Option<u16> {
         None
     }
+    /// For skipping idle loops: if reading `size` bytes at `addr` has no
+    /// side effect that matters and keeps giving the same value, as long as
+    /// the CPU writes nothing, returns the slice-relative cycle up to which
+    /// this holds (`u32::MAX`: for the whole slice). `bit` is the only bit
+    /// the program looks at, if known. 0 = cannot tell; never skip.
+    /// The flag asks for one whole pass to be executed after skipping,
+    /// because reads leave a trace in the device (a latched input).
+    fn stable_until(&self, _addr: u32, _size: u32, _bit: Option<u32>, _delta: u32) -> (u32, bool) {
+        (0, false)
+    }
     #[inline(always)]
     fn try_read_long_fast(&mut self, _addr: u32) -> Option<u32> {
         None
@@ -98,7 +111,29 @@ pub trait Bus {
     fn try_write_long_fast(&mut self, _addr: u32, _val: u32) -> bool {
         false
     }
+    #[inline(always)]
+    fn try_read_byte_fast(&self, _addr: u32) -> Option<u8> {
+        None
+    }
+    #[inline(always)]
+    fn try_write_byte_fast(&mut self, _addr: u32, _val: u8) -> bool {
+        false
+    }
+    #[inline(always)]
+    fn try_write_word_fast(&mut self, _addr: u32, _val: u16) -> bool {
+        false
+    }
+    /// Long write to a device where both words can be written at once
+    /// without a bus error. `false`: write it word by word.
+    #[inline(always)]
+    fn try_write_long_io(&mut self, _addr: u32, _val: u32) -> bool {
+        false
+    }
 }
+
+/// A word address with none of these bits set is even and has no garbage in
+/// the byte that the 68000 does not output.
+const WORD_CHECK: u32 = 0xFF00_0001;
 
 /// Marker for an aborted instruction (bus error / address error).
 #[derive(Debug, Clone, Copy)]
@@ -180,20 +215,19 @@ pub struct Cpu {
     /// Opcode of the instruction being executed.
     pub ir: u16,
     pub(crate) fault: Fault,
-    /// Mode index (see `ea::mode_index`) of the last effective address
-    /// resolved, used to reproduce the PC stacked by address errors.
-    pub(crate) ea_last: u8,
-    pub(crate) ea_last_long: bool,
-    /// Address register value before the last (An)+ / -(An), restored when
-    /// a long access faults.
-    pub(crate) ea_undo_reg: u8,
-    pub(crate) ea_undo_val: u32,
-    /// The last effective address was PC-relative (program space).
-    pub(crate) ea_prog: bool,
+    /// The last effective address resolved (bits 0-5: mode and register,
+    /// 8-9: size, or `ea::EA_PLUS2`), used to reproduce the PC stacked by
+    /// address errors.
+    pub(crate) ea_info: u32,
     /// Bus/internal cycles spent so far in the current instruction
     /// (only maintained with the `ae-timing` feature).
     pub(crate) acc: u32,
     instr_start: u64,
+    /// Target of the last short backward branch taken, and how many more
+    /// times it must be taken in a row before the loop is watched.
+    loop_pc: u32,
+    loop_count: u32,
+    idle: idle::Idle,
 }
 
 impl Default for Cpu {
@@ -229,13 +263,12 @@ impl Cpu {
                 address_error: false,
                 ir_override: false,
             },
-            ea_last: 0,
-            ea_last_long: false,
-            ea_undo_reg: 0,
-            ea_undo_val: 0,
-            ea_prog: false,
+            ea_info: 0,
             acc: 0,
             instr_start: 0,
+            loop_pc: 1,
+            loop_count: 0,
+            idle: idle::Idle::new(),
         }
     }
 
@@ -292,7 +325,9 @@ impl Cpu {
         if old_s != new_s {
             core::mem::swap(&mut self.a[7], &mut self.other_sp);
         }
-        if (v ^ self.sr) & 0x0700 != 0 {
+        if (v ^ self.sr) & 0x0700 != 0 || v & SR_T != 0 {
+            // Look at the interrupt level and the T bit before the next
+            // instruction.
             self.irq_dirty = true;
         }
         self.sr = v;
@@ -442,13 +477,18 @@ impl Cpu {
             return;
         }
         bus.start_slice(base, max_span);
+        if self.idle.watching {
+            // Devices may have changed memory since the last slice.
+            self.idle_restart();
+        }
         loop {
-            let lim = max_span.min(bus.slice_limit());
+            let lim = if B::LIMIT_WITHIN_SLICE { bus.slice_limit() } else { max_span.min(bus.slice_limit()) };
             if self.slice_cycles >= lim {
                 break;
             }
-            // Collapse all five rare control checks into one word load + branch.
-            if (self.ctrl_word() | (self.sr & SR_T) as u32) != 0 {
+            // Collapse all rare control checks into one word load + branch.
+            // (With the T bit set, `irq_dirty` or `trace_pending` is, too.)
+            if self.ctrl_word() != 0 {
                 if self.halted {
                     self.slice_cycles = lim;
                     break;
@@ -466,6 +506,9 @@ impl Cpu {
                         self.irq_dirty = true;
                         continue;
                     }
+                    if self.idle.watching {
+                        self.idle_step(bus, lim);
+                    }
                 }
                 if self.stopped {
                     // Nothing will happen until an interrupt arrives.
@@ -482,27 +525,11 @@ impl Cpu {
                 self.instr_start = base + self.slice_cycles as u64;
                 self.acc = 0;
             }
-            if pc & 1 != 0 {
-                let _ = self.addr_fault(pc, true, true);
-                self.group0_exception(bus);
-                continue;
-            }
-            let op = if let Some(v) = bus.try_read_word_fast(pc & 0xFF_FFFF) {
-                self.pc = pc.wrapping_add(2);
-                self.tick(4);
-                v as u32
-            } else {
-                match bus.read_word_at(pc & 0xFF_FFFF, self.slice_cycles) {
-                    Ok(v) => {
-                        self.pc = pc.wrapping_add(2);
-                        self.tick(4);
-                        v as u32
-                    }
-                    Err(_) => {
-                        let _ = self.bus_fault(pc, true, true);
-                        self.group0_exception(bus);
-                        continue;
-                    }
+            let op = match self.fetch16(bus) {
+                Ok(op) => op,
+                Err(_) => {
+                    self.group0_exception(bus);
+                    continue;
                 }
             };
             if self.exec(bus, op).is_err() {
@@ -511,50 +538,6 @@ impl Cpu {
                 }
                 self.group0_exception(bus);
             }
-        }
-        self.flush_cycles();
-    }
-
-    /// Empty-CPU floor probe mirroring [`Cpu::run`] with identical loop and
-    /// deadline checks, advancing `cycles` by `STEP` instead of executing
-    /// instructions or writing exception frames to guest RAM.
-    #[inline(never)]
-    #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
-    pub fn run_empty<const STEP: u64, B: Bus>(&mut self, bus: &mut B, until: u64) {
-        self.flush_cycles();
-        let base = self.cycles;
-        let max_span = until.saturating_sub(base).min(0x4000_0000) as u32;
-        if max_span == 0 {
-            return;
-        }
-        bus.start_slice(base, max_span);
-        loop {
-            let lim = max_span.min(bus.slice_limit());
-            if self.slice_cycles >= lim {
-                break;
-            }
-            if (self.ctrl_word() | (self.sr & SR_T) as u32) != 0 {
-                if self.halted {
-                    self.slice_cycles = lim;
-                    break;
-                }
-                if self.irq_dirty || self.trace_pending {
-                    self.irq_dirty = false;
-                    if self.trace_pending || self.interrupt_pending() {
-                        self.add_cycles(STEP as u32);
-                        self.irq_dirty = true;
-                        continue;
-                    }
-                }
-                if self.stopped {
-                    self.slice_cycles = lim;
-                    break;
-                }
-                if self.sr & SR_T != 0 {
-                    self.trace_pending = true;
-                }
-            }
-            self.add_cycles(STEP as u32);
         }
         self.flush_cycles();
     }
@@ -569,7 +552,7 @@ impl Cpu {
         }
         let r = match self.fetch16(bus) {
             Ok(op) => {
-                self.ir = op;
+                self.ir = op as u16;
                 if cfg!(feature = "ae-timing") {
                     self.acc = 0;
                 }
@@ -729,12 +712,21 @@ impl Cpu {
         }
     }
 
+    /// `ea::mode_index` of the last effective address.
+    fn ea_index(&self) -> u32 {
+        ea::mode_index((self.ea_info >> 3) & 7, self.ea_info & 7)
+    }
+    fn ea_long(&self) -> bool {
+        self.ea_info >> 8 == Size::Long as u32
+    }
+
     /// The PC the 68000 stacks for a group 0 fault on a data access. The
     /// value depends on how far the prefetch has got when the access is
     /// made; the offsets below were derived from SingleStepTests/m68000.
     fn data_fault_pc(&self, read: bool) -> u32 {
-        let adj: i32 = match self.ea_last {
-            ea::EA_PLUS2 => 2,
+        let idx = if self.ea_info & ea::EA_PLUS2 != 0 { 13 } else { self.ea_index() };
+        let adj: i32 = match idx {
+            13 => 2,
             // d16(An), d8(An,Xn), d16(PC), d8(PC,Xn)
             5 | 6 | 9 | 10 => {
                 if read {
@@ -754,12 +746,12 @@ impl Cpu {
             // -(An)
             4 => {
                 if read {
-                    if self.ea_last_long {
+                    if self.ea_long() {
                         0
                     } else {
                         2
                     }
-                } else if self.ea_last_long {
+                } else if self.ea_long() {
                     2
                 } else {
                     0
@@ -781,12 +773,13 @@ impl Cpu {
     #[cold]
     fn record_fault(&mut self, addr: u32, read: bool, instr: bool, address_error: bool) -> Abort {
         // PC-relative operands are read from program space.
-        let prog = instr || self.ea_prog;
+        let prog = instr || matches!(self.ea_index(), 9 | 10);
         let fc = if prog { self.prog_fc() } else { self.data_fc() };
         let pc = if instr { self.pc } else { self.data_fault_pc(read) };
-        if !instr && self.ea_last_long && self.ea_last == 3 {
+        if !instr && self.ea_long() && self.ea_index() == 3 && self.ea_info & ea::EA_PLUS2 == 0 {
             // A faulting long (An)+ access leaves An unchanged.
-            self.a[self.ea_undo_reg as usize] = self.ea_undo_val;
+            let r = (self.ea_info & 7) as usize;
+            self.a[r] = self.a[r].wrapping_sub(4);
         }
         self.fault = Fault { addr, pc, read, instr, fc, address_error, ir_override: false };
         Abort
@@ -810,22 +803,36 @@ impl Cpu {
         }
     }
 
+    // Each access has a short inline part for main memory and one
+    // out-of-line part for everything else (devices, odd addresses, bits
+    // set in the unused upper byte), which keeps the instruction handlers
+    // small.
+
     #[inline(always)]
-    pub(crate) fn fetch16<B: Bus>(&mut self, bus: &mut B) -> R<u16> {
+    pub(crate) fn fetch16<B: Bus>(&mut self, bus: &mut B) -> R<u32> {
         let pc = self.pc;
+        if pc & WORD_CHECK == 0 {
+            if let Some(v) = bus.try_read_word_fast(pc) {
+                self.pc = pc.wrapping_add(2);
+                self.tick(4);
+                return Ok(v as u32);
+            }
+        }
+        self.fetch16_slow(bus, pc)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
+    fn fetch16_slow<B: Bus>(&mut self, bus: &mut B, pc: u32) -> R<u32> {
         if pc & 1 != 0 {
             return Err(self.addr_fault(pc, true, true));
-        }
-        if let Some(v) = bus.try_read_word_fast(pc & 0xFF_FFFF) {
-            self.pc = pc.wrapping_add(2);
-            self.tick(4);
-            return Ok(v);
         }
         match bus.read_word_at(pc & 0xFF_FFFF, self.slice_cycles) {
             Ok(v) => {
                 self.pc = pc.wrapping_add(2);
                 self.tick(4);
-                Ok(v)
+                Ok(v as u32)
             }
             Err(_) => Err(self.bus_fault(pc, true, true)),
         }
@@ -833,31 +840,55 @@ impl Cpu {
 
     #[inline(always)]
     pub(crate) fn fetch32<B: Bus>(&mut self, bus: &mut B) -> R<u32> {
-        let hi = self.fetch16(bus)? as u32;
-        let lo = self.fetch16(bus)? as u32;
+        let hi = self.fetch16(bus)?;
+        let lo = self.fetch16(bus)?;
         Ok((hi << 16) | lo)
     }
 
     #[inline(always)]
-    pub(crate) fn read8<B: Bus>(&mut self, bus: &mut B, addr: u32) -> R<u8> {
+    pub(crate) fn read8<B: Bus>(&mut self, bus: &mut B, addr: u32) -> R<u32> {
+        if let Some(v) = bus.try_read_byte_fast(addr & 0xFF_FFFF) {
+            self.tick(4);
+            return Ok(v as u32);
+        }
+        self.read8_slow(bus, addr)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
+    fn read8_slow<B: Bus>(&mut self, bus: &mut B, addr: u32) -> R<u32> {
         match bus.read_byte_at(addr & 0xFF_FFFF, self.slice_cycles) {
             Ok(v) => {
                 self.tick(4);
-                Ok(v)
+                Ok(v as u32)
             }
             Err(_) => Err(self.bus_fault(addr, true, false)),
         }
     }
 
     #[inline(always)]
-    pub(crate) fn read16<B: Bus>(&mut self, bus: &mut B, addr: u32) -> R<u16> {
+    pub(crate) fn read16<B: Bus>(&mut self, bus: &mut B, addr: u32) -> R<u32> {
+        if addr & WORD_CHECK == 0 {
+            if let Some(v) = bus.try_read_word_fast(addr) {
+                self.tick(4);
+                return Ok(v as u32);
+            }
+        }
+        self.read16_slow(bus, addr)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
+    fn read16_slow<B: Bus>(&mut self, bus: &mut B, addr: u32) -> R<u32> {
         if addr & 1 != 0 {
             return Err(self.addr_fault(addr, true, false));
         }
         match bus.read_word_at(addr & 0xFF_FFFF, self.slice_cycles) {
             Ok(v) => {
                 self.tick(4);
-                Ok(v)
+                Ok(v as u32)
             }
             Err(_) => Err(self.bus_fault(addr, true, false)),
         }
@@ -865,12 +896,11 @@ impl Cpu {
 
     #[inline(always)]
     pub(crate) fn read32<B: Bus>(&mut self, bus: &mut B, addr: u32) -> R<u32> {
-        if addr & 1 != 0 {
-            return Err(self.addr_fault(addr, true, false));
-        }
-        if let Some(v) = bus.try_read_long_fast(addr & 0xFF_FFFF) {
-            self.tick(8);
-            return Ok(v);
+        if addr & WORD_CHECK == 0 {
+            if let Some(v) = bus.try_read_long_fast(addr) {
+                self.tick(8);
+                return Ok(v);
+            }
         }
         self.read32_slow(bus, addr)
     }
@@ -879,26 +909,24 @@ impl Cpu {
     #[inline(never)]
     #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
     fn read32_slow<B: Bus>(&mut self, bus: &mut B, addr: u32) -> R<u32> {
-        let hi = match bus.read_word_at(addr & 0xFF_FFFF, self.slice_cycles) {
-            Ok(v) => {
-                self.tick(4);
-                v as u32
-            }
-            Err(_) => return Err(self.bus_fault(addr, true, false)),
-        };
-        let addr2 = addr.wrapping_add(2);
-        let lo = match bus.read_word_at(addr2 & 0xFF_FFFF, self.slice_cycles) {
-            Ok(v) => {
-                self.tick(4);
-                v as u32
-            }
-            Err(_) => return Err(self.bus_fault(addr2, true, false)),
-        };
+        let hi = self.read16_slow(bus, addr)?;
+        let lo = self.read16_slow(bus, addr.wrapping_add(2))?;
         Ok((hi << 16) | lo)
     }
 
     #[inline(always)]
     pub(crate) fn write8<B: Bus>(&mut self, bus: &mut B, addr: u32, v: u8) -> R<()> {
+        if bus.try_write_byte_fast(addr & 0xFF_FFFF, v) {
+            self.tick(4);
+            return Ok(());
+        }
+        self.write8_slow(bus, addr, v)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
+    fn write8_slow<B: Bus>(&mut self, bus: &mut B, addr: u32, v: u8) -> R<()> {
         match bus.write_byte_at(addr & 0xFF_FFFF, v, self.slice_cycles) {
             Ok(()) => {
                 self.tick(4);
@@ -910,6 +938,17 @@ impl Cpu {
 
     #[inline(always)]
     pub(crate) fn write16<B: Bus>(&mut self, bus: &mut B, addr: u32, v: u16) -> R<()> {
+        if addr & WORD_CHECK == 0 && bus.try_write_word_fast(addr, v) {
+            self.tick(4);
+            return Ok(());
+        }
+        self.write16_slow(bus, addr, v)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
+    fn write16_slow<B: Bus>(&mut self, bus: &mut B, addr: u32, v: u16) -> R<()> {
         if addr & 1 != 0 {
             return Err(self.addr_fault(addr, false, false));
         }
@@ -924,10 +963,7 @@ impl Cpu {
 
     #[inline(always)]
     pub(crate) fn write32<B: Bus>(&mut self, bus: &mut B, addr: u32, v: u32) -> R<()> {
-        if addr & 1 != 0 {
-            return Err(self.addr_fault(addr, false, false));
-        }
-        if bus.try_write_long_fast(addr & 0xFF_FFFF, v) {
+        if addr & WORD_CHECK == 0 && bus.try_write_long_fast(addr, v) {
             self.tick(8);
             return Ok(());
         }
@@ -938,18 +974,34 @@ impl Cpu {
     #[inline(never)]
     #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
     fn write32_slow<B: Bus>(&mut self, bus: &mut B, addr: u32, v: u32) -> R<()> {
-        match bus.write_word_at(addr & 0xFF_FFFF, (v >> 16) as u16, self.slice_cycles) {
-            Ok(()) => self.tick(4),
-            Err(_) => return Err(self.bus_fault(addr, false, false)),
+        if addr & 1 == 0 && bus.try_write_long_io(addr & 0xFF_FFFF, v) {
+            self.tick(8);
+            return Ok(());
         }
-        let addr2 = addr.wrapping_add(2);
-        match bus.write_word_at(addr2 & 0xFF_FFFF, v as u16, self.slice_cycles) {
-            Ok(()) => {
-                self.tick(4);
-                Ok(())
-            }
-            Err(_) => Err(self.bus_fault(addr2, false, false)),
+        self.write16_slow(bus, addr, (v >> 16) as u16)?;
+        self.write16_slow(bus, addr.wrapping_add(2), v as u16)
+    }
+
+    /// Long write for `-(An)`: if done word by word, the low word is first.
+    #[inline(always)]
+    pub(crate) fn write32_low_first<B: Bus>(&mut self, bus: &mut B, addr: u32, v: u32) -> R<()> {
+        if addr & WORD_CHECK == 0 && bus.try_write_long_fast(addr, v) {
+            self.tick(8);
+            return Ok(());
         }
+        self.write32_low_first_slow(bus, addr, v)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
+    fn write32_low_first_slow<B: Bus>(&mut self, bus: &mut B, addr: u32, v: u32) -> R<()> {
+        if addr & 1 == 0 && bus.try_write_long_io(addr & 0xFF_FFFF, v) {
+            self.tick(8);
+            return Ok(());
+        }
+        self.write16_slow(bus, addr.wrapping_add(2), v as u16)?;
+        self.write16_slow(bus, addr, (v >> 16) as u16)
     }
 
     #[inline(always)]

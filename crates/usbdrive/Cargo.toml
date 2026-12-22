@@ -1,0 +1,11 @@
+[package]
+name = "usbdrive"
+description = "USB mass storage device on a flash partition (no_std + alloc, no hardware access)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+embassy-usb-driver = "0.2.2"
+flashfs = { path = "../flashfs" }

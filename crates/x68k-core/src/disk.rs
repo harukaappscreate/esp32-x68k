@@ -16,6 +16,15 @@ pub trait DiskImage {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    /// Bytes written that are lost at power off unless `save` is called.
+    fn unsaved(&self) -> usize {
+        0
+    }
+    /// Store what was written permanently. Returns false if that failed;
+    /// nothing written is forgotten then.
+    fn save(&mut self) -> bool {
+        true
+    }
 }
 
 impl DiskImage for Vec<u8> {

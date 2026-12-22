@@ -238,6 +238,14 @@ impl Crtc {
         rem < self.hsync_cycles
     }
 
+    /// Cycles from `dt` (after `frame_start`) to the next change of
+    /// `hsync_at_offset`; at least 1.
+    pub fn hsync_stable_for(&self, dt: u32) -> u32 {
+        let rem = dt % self.line_cycles.max(1);
+        let end = if rem < self.hsync_cycles { self.hsync_cycles } else { self.line_cycles };
+        end.saturating_sub(rem).max(1)
+    }
+
     /// H-SYNC level at `now` (true during the horizontal sync pulse).
     #[inline(always)]
     pub fn hsync(&self, now: u64) -> bool {

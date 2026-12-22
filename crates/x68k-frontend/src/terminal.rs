@@ -4,6 +4,15 @@
 //!
 //! Characters become X68000 key presses and releases. ESC [ A/B/C/D are the
 //! cursor keys. Ctrl+] (0x1D) starts an emulator command (see `Command`).
+//!
+//! The browser page (web/pad.html) also sends 5-byte packets that start with
+//! RS (0x1E), which no terminal key produces by itself:
+//!
+//! - `RS J p h h`: joystick port `p` ('1' or '2'), pressed buttons as two
+//!   hex digits (`x68k_core::misc::JOY_*` bits, 1 = pressed). The whole
+//!   state is sent on every change and repeated about every 100 ms.
+//! - `RS K h h s`: X68000 key `hh` (scan code, hex), `s` = '1' pressed or
+//!   '0' released. Unlike typed characters, a key can be held.
 
 use alloc::collections::VecDeque;
 
@@ -44,6 +53,14 @@ pub enum Command {
     Bootloader,
     /// Ctrl+] a : toggle 500 Hz USB audio test tone.
     TestTone,
+    /// Ctrl+] c : next colour setting of the panel.
+    Tone,
+    /// Ctrl+] n : put in the next floppy image and reset the X68000.
+    NextDisk,
+    /// Ctrl+] w : write changes of the floppies into their files.
+    SaveDisks,
+    /// Ctrl+] u : become a USB drive that holds the files.
+    UsbDrive,
     /// Ctrl+] ? : help.
     Help,
 }
@@ -54,18 +71,95 @@ enum State {
     Esc,
     Csi,
     Cmd,
+    /// Inside a packet: number of bytes collected so far.
+    Packet(u8),
 }
 
 pub struct Terminal {
     state: State,
     last_cr: bool,
+    packet: [u8; 4],
+    /// Current joystick state and every button seen since `take_joy`.
+    joy: [u8; 2],
+    joy_seen: [u8; 2],
+    /// Keys held down by `K` packets, one bit per scan code.
+    held: u128,
+    /// Joystick packets received (wraps); lets the host notice silence.
+    pub joy_packets: u32,
+    /// Set when something other than a packet arrives (a person typing).
+    pub typed: bool,
     pub keys: VecDeque<KeyEvent>,
     pub commands: VecDeque<Command>,
 }
 
+fn hex(b: u8) -> Option<u8> {
+    (b as char).to_digit(16).map(|v| v as u8)
+}
+
 impl Terminal {
     pub fn new() -> Self {
-        Terminal { state: State::Normal, last_cr: false, keys: VecDeque::new(), commands: VecDeque::new() }
+        Terminal {
+            state: State::Normal,
+            last_cr: false,
+            packet: [0; 4],
+            joy: [0; 2],
+            joy_seen: [0; 2],
+            held: 0,
+            joy_packets: 0,
+            typed: false,
+            keys: VecDeque::new(),
+            commands: VecDeque::new(),
+        }
+    }
+
+    /// Joystick states for the next frame. A button pressed and released
+    /// since the last call still counts as pressed once.
+    pub fn take_joy(&mut self) -> [u8; 2] {
+        let out = [self.joy[0] | self.joy_seen[0], self.joy[1] | self.joy_seen[1]];
+        self.joy_seen = [0; 2];
+        out
+    }
+
+    /// Release every joystick button and every key held by a packet (the
+    /// sender went away).
+    pub fn release_all(&mut self) {
+        self.joy = [0; 2];
+        self.joy_seen = [0; 2];
+        for code in 1..0x80u8 {
+            if self.held >> code & 1 != 0 {
+                self.keys.push_back(KeyEvent { code, pressed: false });
+            }
+        }
+        self.held = 0;
+    }
+
+    fn end_packet(&mut self) {
+        let [kind, a, b, c] = self.packet;
+        match kind {
+            b'J' => {
+                if let (b'1' | b'2', Some(hi), Some(lo)) = (a, hex(b), hex(c)) {
+                    let port = (a - b'1') as usize;
+                    self.joy[port] = hi << 4 | lo;
+                    self.joy_seen[port] |= self.joy[port];
+                    self.joy_packets = self.joy_packets.wrapping_add(1);
+                }
+            }
+            b'K' => {
+                if let (Some(hi), Some(lo), b'0' | b'1') = (hex(a), hex(b), c) {
+                    let code = hi << 4 | lo;
+                    if (1..0x80).contains(&code) && self.keys.len() <= 512 {
+                        let pressed = c == b'1';
+                        if pressed {
+                            self.held |= 1 << code;
+                        } else {
+                            self.held &= !(1 << code);
+                        }
+                        self.keys.push_back(KeyEvent { code, pressed });
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn tap(&mut self, code: u8, shift: bool, ctrl: bool) {
@@ -96,6 +190,22 @@ impl Terminal {
     }
 
     pub fn feed(&mut self, b: u8) {
+        // A packet may start at any time, also after a cut-off one.
+        if b == 0x1E {
+            self.flush_escape();
+            self.state = State::Packet(0);
+            return;
+        }
+        if let State::Packet(n) = self.state {
+            self.packet[n as usize] = b;
+            self.state = State::Packet(n + 1);
+            if n == 3 {
+                self.state = State::Normal;
+                self.end_packet();
+            }
+            return;
+        }
+        self.typed = true;
         match self.state {
             State::Cmd => {
                 self.state = State::Normal;
@@ -112,6 +222,10 @@ impl Terminal {
                     b'r' => Command::Reset,
                     b'b' => Command::Bootloader,
                     b'a' => Command::TestTone,
+                    b'c' => Command::Tone,
+                    b'n' => Command::NextDisk,
+                    b'w' => Command::SaveDisks,
+                    b'u' => Command::UsbDrive,
                     _ => Command::Help,
                 };
                 self.commands.push_back(c);
@@ -138,7 +252,7 @@ impl Terminal {
                 }
                 return;
             }
-            State::Normal => {}
+            State::Normal | State::Packet(_) => {}
         }
         let was_cr = self.last_cr;
         self.last_cr = b == b'\r';
@@ -172,4 +286,6 @@ impl Terminal {
 pub const HELP: &str = "\r\n\
 X68000 on ESP32-S3: type here to use the X68000 keyboard.\r\n\
 Ctrl+] then: v view fit/crop, h/j/k/l move the crop window, t text screen,\r\n\
-             s stats, p pace 10MHz/max, o rotate the panel, r reset, b bootloader, a audio tone, ? this help\r\n";
+             s stats, p pace 10MHz/max, o rotate the panel, c colours, a audio tone,\r\n\
+             n next floppy and reset, w save floppy changes, u USB drive, r reset,\r\n\
+             b bootloader, ? this help\r\n";

@@ -26,6 +26,12 @@ static CC_MASK: [u16; 16] = [
     0xF3FC, // 15: LE (Z || N != V)
 ];
 
+// `Alu` as a const parameter.
+const ALU_OR: u32 = 0;
+const ALU_AND: u32 = 1;
+const ALU_SUB: u32 = 2;
+const ALU_ADD: u32 = 3;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Alu {
     Or,
@@ -33,6 +39,17 @@ enum Alu {
     Eor,
     Add,
     Sub,
+}
+
+/// N and Z of `r`, and V from bit 31 of `v`, for operands shifted to the top.
+#[inline(always)]
+fn top_flags(r: u32, v: u32) -> u32 {
+    let nv = ((r >> 28) & FLAG_N as u32) | ((v >> 30) & FLAG_V as u32);
+    if r == 0 {
+        nv | FLAG_Z as u32
+    } else {
+        nv
+    }
 }
 
 impl Cpu {
@@ -54,6 +71,18 @@ impl Cpu {
 
     #[inline(always)]
     fn add_core(&mut self, src: u32, dst: u32, x: u32, size: Size, addx: bool) -> u32 {
+        if !addx {
+            // Work in the top bits, where the carry falls out by itself.
+            let sh = 32 - size.bits();
+            let (s, d) = (src << sh, dst << sh);
+            let r = d.wrapping_add(s);
+            let mut ccr = top_flags(r, (s ^ r) & (d ^ r));
+            if r < s {
+                ccr |= (FLAG_C | FLAG_X) as u32;
+            }
+            self.sr = (self.sr & 0xFF00) | ccr as u16;
+            return r >> sh;
+        }
         let m = size.mask();
         let msb = size.msb();
         let res = dst.wrapping_add(src).wrapping_add(x) & m;
@@ -80,6 +109,19 @@ impl Cpu {
 
     #[inline(always)]
     fn sub_core(&mut self, src: u32, dst: u32, x: u32, size: Size, mode: SubMode) -> u32 {
+        if !matches!(mode, SubMode::Subx) {
+            let sh = 32 - size.bits();
+            let (s, d) = (src << sh, dst << sh);
+            let r = d.wrapping_sub(s);
+            let mut ccr = top_flags(r, (s ^ d) & (d ^ r));
+            if matches!(mode, SubMode::Cmp) {
+                ccr |= (self.sr & FLAG_X) as u32 | (d < s) as u32;
+            } else if d < s {
+                ccr |= (FLAG_C | FLAG_X) as u32;
+            }
+            self.sr = (self.sr & 0xFF00) | ccr as u16;
+            return r >> sh;
+        }
         let m = size.mask();
         let msb = size.msb();
         let res = dst.wrapping_sub(src).wrapping_sub(x) & m;
@@ -221,6 +263,7 @@ impl Cpu {
 
     #[inline(always)]
     pub(crate) fn exec<B: Bus>(&mut self, bus: &mut B, op: u32) -> R<()> {
+        debug_assert!(op <= 0xFFFF);
         match op >> 12 {
             0x0 => self.group0(bus, op),
             0x1 => self.op_move::<0, _>(bus, op),
@@ -230,6 +273,11 @@ impl Cpu {
             0x5 => self.group5(bus, op),
             0x6 => self.op_bcc(bus, op),
             0x7 => self.op_moveq(bus, op),
+            0x8 if op & 0x1C0 < 0xC0 => self.op_alu_dn::<ALU_OR, _>(bus, op),
+            0x9 if op & 0x1C0 < 0xC0 => self.op_alu_dn::<ALU_SUB, _>(bus, op),
+            0xB if op & 0x1C0 < 0xC0 => self.op_cmp(bus, op),
+            0xC if op & 0x1C0 < 0xC0 => self.op_alu_dn::<ALU_AND, _>(bus, op),
+            0xD if op & 0x1C0 < 0xC0 => self.op_alu_dn::<ALU_ADD, _>(bus, op),
             0x8 => self.group8(bus, op),
             0x9 => self.group9d(bus, op, Alu::Sub),
             0xA => {
@@ -241,11 +289,13 @@ impl Cpu {
             0xC => self.group_c(bus, op),
             0xD => self.group9d(bus, op, Alu::Add),
             0xE => self.group_e(bus, op),
-            _ => {
+            0xF => {
                 let pc = self.instr_pc;
                 self.exception(bus, vector::LINE_F, pc, 34);
                 Ok(())
             }
+            // SAFETY: opcodes are 16-bit values, so `op >> 12` is 0..=15.
+            _ => unsafe { core::hint::unreachable_unchecked() },
         }
     }
 
@@ -278,7 +328,7 @@ impl Cpu {
         if mode == 7 && reg == 4 && matches!(kind, 0 | 1 | 5) {
             return match sz {
                 0 => {
-                    let imm = self.fetch16(bus)? & 0x1F;
+                    let imm = self.fetch16(bus)? as u16 & 0x1F;
                     let ccr = self.ccr();
                     let v = match kind {
                         0 => ccr | imm,
@@ -293,7 +343,7 @@ impl Cpu {
                     if !self.supervisor() {
                         return self.privilege(bus);
                     }
-                    let imm = self.fetch16(bus)?;
+                    let imm = self.fetch16(bus)? as u16;
                     let sr = self.sr();
                     let v = match kind {
                         0 => sr | imm,
@@ -514,25 +564,24 @@ impl Cpu {
         let sr = op & 7;
         let dm = (op >> 6) & 7;
         let dr = (op >> 9) & 7;
-        let sclass = if size == Size::Byte { DATA } else { ALL };
-        if !ea_ok(sm, sr, sclass) {
+        let t = (SZ as usize) << 6;
+        let src_cost = MOVE_SRC[t | (op & 63) as usize] as u32;
+        let cost = src_cost + MOVE_DST[t | ((op >> 6) & 63) as usize] as u32;
+        if cost >= MOVE_BAD {
             return self.illegal(bus);
         }
+        let v = if sm == 3 {
+            // (An)+ without a call: copy loops use it all the time.
+            let addr = self.post_increment(sr, size);
+            self.read_mem(bus, addr, size)?
+        } else {
+            self.read_operand(bus, sm, sr, size)?
+        };
         if dm == 1 {
-            if size == Size::Byte {
-                return self.illegal(bus);
-            }
-            let v = self.read_operand(bus, sm, sr, size)?;
             self.a[dr as usize] = size.sext(v);
-            self.add_cycles(4 + ea_time(sm, sr, size));
+            self.add_cycles(cost);
             return Ok(());
         }
-        if !ea_ok(dm, dr, DATA_ALT) {
-            return self.illegal(bus);
-        }
-        let v = self.read_operand(bus, sm, sr, size)?;
-        let dst_cost = move_dest_time(dm, dr, size);
-        let cost = 4 + ea_time(sm, sr, size) + dst_cost;
         if dm == 0 {
             self.set_d(dr as usize, size, v);
             self.logic_flags(v, size);
@@ -543,28 +592,27 @@ impl Cpu {
             // MOVE.L to -(An) writes the low word first, at An-2; a fault
             // leaves An unchanged.
             let r = dr as usize;
-            self.ea_last = 4;
-            self.ea_last_long = true;
-            self.ea_prog = false;
-            self.ea_undo_reg = r as u8;
-            self.ea_undo_val = self.a[r];
+            self.note_ea(4, dr, Size::Long);
             let addr = self.a[r].wrapping_sub(4);
             self.logic_flags(v, size);
             self.tick(4);
-            if let Err(e) = self.write16(bus, addr.wrapping_add(2), v as u16) {
-                self.add_cycles(cost);
-                return Err(e);
-            }
-            if let Err(e) = self.write16(bus, addr, (v >> 16) as u16) {
-                self.add_cycles(cost);
-                return Err(e);
-            }
-            self.a[r] = addr;
+            let res = self.write32_low_first(bus, addr, v);
             self.add_cycles(cost);
-            return Ok(());
+            if res.is_ok() {
+                self.a[r] = addr;
+            }
+            return res;
         }
-        let ea = match self.ea(bus, dm, dr, size) {
-            Ok(ea) => ea,
+        let ea = if dm == 2 {
+            self.note_ea(dm, dr, size);
+            Ok(self.a[dr as usize])
+        } else if dm == 3 {
+            Ok(self.post_increment(dr, size))
+        } else {
+            self.ea_mem(bus, (dm << 3) | dr, size)
+        };
+        let addr = match ea {
+            Ok(addr) => addr,
             Err(e) => {
                 self.add_cycles(cost);
                 return Err(e);
@@ -575,7 +623,7 @@ impl Cpu {
             // Compute MOVE.L flags once on the common non-faulting path, while
             // preserving exact intermediate pre-fault flags if the write faults
             // (SingleStepTests, MAME microcode).
-            let r = self.write_ea(bus, ea, size, v);
+            let r = self.write_mem(bus, addr, size, v);
             self.add_cycles(cost);
             return match r {
                 Ok(()) => {
@@ -602,7 +650,7 @@ impl Cpu {
             };
         }
         self.logic_flags(v, size);
-        let r = self.write_ea(bus, ea, size, v);
+        let r = self.write_mem(bus, addr, size, v);
         self.add_cycles(cost);
         match r {
             Ok(()) => Ok(()),
@@ -632,7 +680,11 @@ impl Cpu {
         }
         match dm {
             // (An)+: the increment is not committed.
-            3 => self.a[dr as usize] = self.ea_undo_val,
+            3 if (self.ea_info >> 8) != Size::Long as u32 => {
+                let size = if self.ea_info >> 8 == 0 { Size::Byte } else { Size::Word };
+                let r = dr as usize;
+                self.a[r] = self.a[r].wrapping_sub(step_bytes(size, r));
+            }
             // -(An): the next opcode has already been fetched into IR.
             4 => {
                 if let Ok(next) = bus.read_word(self.pc & 0xFF_FFFE) {
@@ -803,7 +855,7 @@ impl Cpu {
                     let sr = self.read16(bus, sp)?;
                     let pc = self.read32(bus, sp.wrapping_add(2))?;
                     self.a[7] = sp.wrapping_add(6);
-                    self.set_sr(sr);
+                    self.set_sr(sr as u16);
                     self.add_cycles(20);
                     self.jump(pc)
                 }
@@ -828,7 +880,7 @@ impl Cpu {
                 0x4E58..=0x4E5F => {
                     // UNLK
                     let r = reg as usize;
-                    self.ea_last = EA_PLUS2;
+                    self.ea_info = EA_PLUS2;
                     let sp = self.a[r];
                     let v = self.read32(bus, sp)?;
                     self.a[7] = sp.wrapping_add(4);
@@ -864,7 +916,7 @@ impl Cpu {
                     if !self.supervisor() {
                         return self.privilege(bus);
                     }
-                    let imm = self.fetch16(bus)?;
+                    let imm = self.fetch16(bus)? as u16;
                     self.set_sr(imm);
                     self.stopped = true;
                     self.irq_dirty = true;
@@ -887,7 +939,7 @@ impl Cpu {
                     let ccr = self.read16(bus, sp)?;
                     let pc = self.read32(bus, sp.wrapping_add(2))?;
                     self.a[7] = sp.wrapping_add(6);
-                    self.set_ccr(ccr);
+                    self.set_ccr(ccr as u16);
                     self.add_cycles(20);
                     self.jump(pc)
                 }
@@ -1088,9 +1140,10 @@ impl Cpu {
         if !ea_ok(mode, reg, class) {
             return self.illegal(bus);
         }
-        let mask = self.fetch16(bus)?;
+        // Registers still to transfer.
+        let mut mask = self.fetch16(bus)?;
         let step = size_bytes(size);
-        self.ea_last = EA_PLUS2;
+        self.ea_info = EA_PLUS2;
         let per = if size.is_long() { 8 } else { 4 };
         let r = reg as usize;
         let mut n = 0u32;
@@ -1098,58 +1151,55 @@ impl Cpu {
             if mode == 4 {
                 let mut addr = self.a[r];
                 let orig = addr;
-                for i in 0..16 {
-                    if mask & (1 << i) != 0 {
-                        let rn = 15 - i;
-                        let v = if rn >= 8 {
-                            if rn - 8 == r {
-                                orig
-                            } else {
-                                self.a[(rn - 8) & 7]
-                            }
+                while mask != 0 {
+                    let rn = 15 - mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let v = if rn >= 8 {
+                        if rn - 8 == r {
+                            orig
                         } else {
-                            self.d[rn & 7]
-                        };
-                        addr = addr.wrapping_sub(step);
-                        if size.is_long() {
-                            // Predecrement long: low word first.
-                            self.write16(bus, addr.wrapping_add(2), v as u16)?;
-                            self.write16(bus, addr, (v >> 16) as u16)?;
-                        } else {
-                            self.write16(bus, addr, v as u16)?;
+                            self.a[(rn - 8) & 7]
                         }
-                        n += 1;
+                    } else {
+                        self.d[rn & 7]
+                    };
+                    addr = addr.wrapping_sub(step);
+                    if size.is_long() {
+                        self.write32_low_first(bus, addr, v)?;
+                    } else {
+                        self.write16(bus, addr, v as u16)?;
                     }
+                    n += 1;
                 }
                 self.a[r] = addr;
                 self.add_cycles(8 + n * per);
             } else {
                 let mut addr = self.control_addr(bus, mode, reg)?;
-                self.ea_last = EA_PLUS2;
-                for i in 0..16 {
-                    if mask & (1 << i) != 0 {
-                        let v = if i >= 8 { self.a[(i - 8) & 7] } else { self.d[i & 7] };
-                        self.write_mem(bus, addr, size, v)?;
-                        addr = addr.wrapping_add(step);
-                        n += 1;
-                    }
+                self.ea_info |= EA_PLUS2;
+                while mask != 0 {
+                    let i = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let v = if i >= 8 { self.a[(i - 8) & 7] } else { self.d[i & 7] };
+                    self.write_mem(bus, addr, size, v)?;
+                    addr = addr.wrapping_add(step);
+                    n += 1;
                 }
                 self.add_cycles(movem_base(mode, reg, true) + n * per);
             }
         } else {
             let mut addr = if mode == 3 { self.a[r] } else { self.control_addr(bus, mode, reg)? };
-            self.ea_last = EA_PLUS2;
-            for i in 0..16 {
-                if mask & (1 << i) != 0 {
-                    let v = size.sext(self.read_mem(bus, addr, size)?);
-                    if i >= 8 {
-                        self.a[(i - 8) & 7] = v;
-                    } else {
-                        self.d[i & 7] = v;
-                    }
-                    addr = addr.wrapping_add(step);
-                    n += 1;
+            self.ea_info |= EA_PLUS2;
+            while mask != 0 {
+                let i = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let v = size.sext(self.read_mem(bus, addr, size)?);
+                if i >= 8 {
+                    self.a[(i - 8) & 7] = v;
+                } else {
+                    self.d[i & 7] = v;
                 }
+                addr = addr.wrapping_add(step);
+                n += 1;
             }
             // The 68000 performs one extra word read past the last register.
             self.read16(bus, addr)?;
@@ -1210,8 +1260,17 @@ impl Cpu {
             self.add_cycles(8 + ea_time(mode, reg, Size::Byte));
             return Ok(());
         }
-        // ADDQ / SUBQ
-        let size = Size::from_bits(op >> 6).unwrap_or(Size::Long);
+        match (op >> 6) & 3 {
+            0 => self.addq_sized(bus, op, Size::Byte),
+            1 => self.addq_sized(bus, op, Size::Word),
+            _ => self.addq_sized(bus, op, Size::Long),
+        }
+    }
+
+    /// ADDQ / SUBQ
+    #[inline(always)]
+    fn addq_sized<B: Bus>(&mut self, bus: &mut B, op: u32, size: Size) -> R<()> {
+        let (mode, reg) = ((op >> 3) & 7, op & 7);
         if !ea_ok(mode, reg, ALTERABLE) || (mode == 1 && size == Size::Byte) {
             return self.illegal(bus);
         }
@@ -1226,25 +1285,28 @@ impl Cpu {
             self.add_cycles(8);
             return Ok(());
         }
-        let ea = self.ea(bus, mode, reg, size)?;
-        let dst = self.read_ea(bus, ea, size)?;
+        let r = reg as usize;
+        let addr = if mode == 0 {
+            0
+        } else if mode == 2 {
+            self.note_ea(mode, reg, size);
+            self.a[r]
+        } else {
+            self.ea_mem(bus, (mode << 3) | reg, size)?
+        };
+        let dst = if mode == 0 { self.d[r] } else { self.read_mem(bus, addr, size)? };
         let res = if sub {
             self.sub_core(data, dst, 0, size, SubMode::Sub)
         } else {
             self.add_core(data, dst, 0, size, false)
         };
-        self.write_ea(bus, ea, size, res)?;
-        self.add_cycles(if mode == 0 {
-            if size.is_long() {
-                8
-            } else {
-                4
-            }
-        } else if size.is_long() {
-            12 + ea_time(mode, reg, size)
+        if mode == 0 {
+            self.set_d(r, size, res);
+            self.add_cycles(if size.is_long() { 8 } else { 4 });
         } else {
-            8 + ea_time(mode, reg, size)
-        });
+            self.write_mem(bus, addr, size, res)?;
+            self.add_cycles(if size.is_long() { 12 } else { 8 } + ea_time(mode, reg, size));
+        }
         Ok(())
     }
 
@@ -1266,6 +1328,7 @@ impl Cpu {
         let stacked = base;
         match cc {
             0 => {
+                self.note_loop(d8, target);
                 self.add_cycles(10);
                 self.jump_timed(target, stacked, 2)
             }
@@ -1279,6 +1342,7 @@ impl Cpu {
             }
             _ => {
                 if self.cond(cc) {
+                    self.note_loop(d8, target);
                     self.add_cycles(10);
                     self.jump_timed(target, stacked, 2)
                 } else {
@@ -1309,7 +1373,64 @@ impl Cpu {
         }
     }
 
-    /// OR/AND/ADD/SUB with a data register.
+    /// OR/AND/ADD/SUB <ea>,Dn (opmode 0..=2).
+    #[inline(never)]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
+    fn op_alu_dn<const KIND: u32, B: Bus>(&mut self, bus: &mut B, op: u32) -> R<()> {
+        let kind = const {
+            match KIND {
+                ALU_OR => Alu::Or,
+                ALU_AND => Alu::And,
+                ALU_SUB => Alu::Sub,
+                _ => Alu::Add,
+            }
+        };
+        match (op >> 6) & 3 {
+            0 => self.alu_dn_sized(bus, op, kind, Size::Byte),
+            1 => self.alu_dn_sized(bus, op, kind, Size::Word),
+            _ => self.alu_dn_sized(bus, op, kind, Size::Long),
+        }
+    }
+
+    #[inline(always)]
+    fn alu_dn_sized<B: Bus>(&mut self, bus: &mut B, op: u32, kind: Alu, size: Size) -> R<()> {
+        let (mode, reg) = ((op >> 3) & 7, op & 7);
+        let dr = ((op >> 9) & 7) as usize;
+        let time = ALU_DN[(if size.is_long() { 64 } else { 0 } | (op & 63)) as usize] as u32;
+        if time == 0 || (mode == 1 && (size == Size::Byte || matches!(kind, Alu::Or | Alu::And))) {
+            return self.illegal(bus);
+        }
+        let src = self.read_operand(bus, mode, reg, size)?;
+        let dst = self.d[dr];
+        let res = self.alu(kind, src, dst, size);
+        self.set_d(dr, size, res);
+        self.add_cycles(time);
+        Ok(())
+    }
+
+    /// CMP <ea>,Dn.
+    #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
+    fn op_cmp<B: Bus>(&mut self, bus: &mut B, op: u32) -> R<()> {
+        match (op >> 6) & 3 {
+            0 => self.cmp_sized(bus, op, Size::Byte),
+            1 => self.cmp_sized(bus, op, Size::Word),
+            _ => self.cmp_sized(bus, op, Size::Long),
+        }
+    }
+
+    #[inline(always)]
+    fn cmp_sized<B: Bus>(&mut self, bus: &mut B, op: u32, size: Size) -> R<()> {
+        let (mode, reg) = ((op >> 3) & 7, op & 7);
+        if !ea_ok(mode, reg, if size == Size::Byte { DATA } else { ALL }) {
+            return self.illegal(bus);
+        }
+        let src = self.read_operand(bus, mode, reg, size)?;
+        self.sub_core(src, self.d[((op >> 9) & 7) as usize], 0, size, SubMode::Cmp);
+        self.add_cycles(if size.is_long() { 6 } else { 4 } + ea_time(mode, reg, size));
+        Ok(())
+    }
+
+    /// OR/AND/ADD/SUB Dn,<ea> (opmode 4..=6).
     #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
     fn op_logic_arith<B: Bus>(&mut self, bus: &mut B, op: u32, kind: Alu) -> R<()> {
         let mode = (op >> 3) & 7;
@@ -1317,50 +1438,19 @@ impl Cpu {
         let dr = ((op >> 9) & 7) as usize;
         let opmode = (op >> 6) & 7;
         let size = Size::from_bits(opmode).unwrap_or(Size::Long);
-        if opmode < 4 {
-            // <ea> op Dn -> Dn
-            let class = match kind {
-                Alu::Add | Alu::Sub => {
-                    if size == Size::Byte {
-                        DATA
-                    } else {
-                        ALL
-                    }
-                }
-                _ => DATA,
-            };
-            if !ea_ok(mode, reg, class) {
-                return self.illegal(bus);
-            }
-            let src = self.read_operand(bus, mode, reg, size)?;
-            let dst = self.d[dr] & size.mask();
-            let res = self.alu(kind, src, dst, size);
-            self.set_d(dr, size, res);
-            let et = ea_time(mode, reg, size);
-            self.add_cycles(if size.is_long() {
-                if mode == 0 || mode == 1 || (mode == 7 && reg == 4) {
-                    8 + et
-                } else {
-                    6 + et
-                }
-            } else {
-                4 + et
-            });
-            Ok(())
-        } else {
-            // Dn op <ea> -> <ea>
-            if !ea_ok(mode, reg, MEM_ALT) {
-                return self.illegal(bus);
-            }
-            let ea = self.ea(bus, mode, reg, size)?;
-            let dst = self.read_ea(bus, ea, size)?;
-            let src = self.d[dr] & size.mask();
-            let res = self.alu(kind, src, dst, size);
-            self.write_ea(bus, ea, size, res)?;
-            let et = ea_time(mode, reg, size);
-            self.add_cycles(if size.is_long() { 12 + et } else { 8 + et });
-            Ok(())
+        if !ea_ok(mode, reg, MEM_ALT) {
+            return self.illegal(bus);
         }
+        let Ea::Mem(addr) = self.ea(bus, mode, reg, size)? else {
+            return Ok(()); // cannot happen: MEM_ALT
+        };
+        let dst = self.read_mem(bus, addr, size)?;
+        let src = self.d[dr] & size.mask();
+        let res = self.alu(kind, src, dst, size);
+        self.write_mem(bus, addr, size, res)?;
+        let et = ea_time(mode, reg, size);
+        self.add_cycles(if size.is_long() { 12 + et } else { 8 + et });
+        Ok(())
     }
 
     fn op_divu<B: Bus>(&mut self, bus: &mut B, op: u32) -> R<()> {
@@ -1566,7 +1656,7 @@ impl Cpu {
                 self.set_d(rx, size, res);
                 self.add_cycles(if size.is_long() { 8 } else { 4 });
             } else {
-                self.ea_last = EA_PLUS2;
+                self.ea_info = EA_PLUS2;
                 self.tick(2);
                 let step = |r: usize| if size == Size::Byte && r == 7 { 2 } else { size_bytes(size) };
                 let (src, dst, da);
@@ -1634,26 +1724,12 @@ impl Cpu {
                 self.add_cycles(6 + ea_time(mode, reg, size));
                 Ok(())
             }
-            0..=2 => {
-                let size = Size::from_bits(opmode).unwrap_or(Size::Long);
-                let class = if size == Size::Byte { DATA } else { ALL };
-                if !ea_ok(mode, reg, class) {
-                    return self.illegal(bus);
-                }
-                let src = self.read_operand(bus, mode, reg, size)?;
-                let dst = self.d[r] & size.mask();
-                self.sub_core(src, dst, 0, size, SubMode::Cmp);
-                let et = ea_time(mode, reg, size);
-                self.add_cycles(if size.is_long() { 6 + et } else { 4 + et });
-                Ok(())
-            }
             _ => {
                 let size = Size::from_bits(opmode).unwrap_or(Size::Long);
                 if mode == 1 {
                     // CMPM (Ay)+,(Ax)+
                     let ry = reg as usize;
-                    self.ea_last = EA_PLUS2;
-                    self.ea_prog = false;
+                    self.ea_info = EA_PLUS2;
                     // The address registers are bumped by 2 before each read
                     // (as seen when the read faults), then by the rest.
                     let step = |r: usize| if size == Size::Byte && r == 7 { 2 } else { size_bytes(size) };
@@ -1921,9 +1997,52 @@ enum SubMode {
     Subx,
 }
 
+/// Marks an invalid operand in the tables below (more than any time).
+const MOVE_BAD: u32 = 0x60;
+
+hot_table! {
+    /// OR/AND/ADD/SUB <ea>,Dn: time by source field, for byte and word, then
+    /// for long; 0 for an invalid operand.
+    ALU_DN: [u8; 128] = i => {
+        let (mode, reg) = ((i >> 3) & 7, i & 7);
+        let idx = mode_index(mode, reg);
+        if idx == 12 {
+            0
+        } else if i < 64 {
+            4 + ea_time_calc(mode, reg, Size::Word) as u8
+        } else if idx < 2 || idx == 11 {
+            8 + ea_time_calc(mode, reg, Size::Long) as u8
+        } else {
+            6 + ea_time_calc(mode, reg, Size::Long) as u8
+        }
+    }
+}
+hot_table! {
+    /// MOVE: base time and source time, by size and source field.
+    MOVE_SRC: [u8; 192] = i => {
+        let (mode, reg) = ((i >> 3) & 7, i & 7);
+        if mode_index(mode, reg) == 12 || (i < 64 && mode == 1) {
+            MOVE_BAD as u8
+        } else {
+            4 + ea_time_calc(mode, reg, if i < 128 { Size::Word } else { Size::Long }) as u8
+        }
+    }
+}
+hot_table! {
+    /// MOVE: destination time, by size and destination field (register
+    /// first, then mode).
+    MOVE_DST: [u8; 192] = i => {
+        let (mode, reg) = (i & 7, (i >> 3) & 7);
+        if (mode == 7 && reg > 1) || (i < 64 && mode == 1) {
+            MOVE_BAD as u8
+        } else {
+            move_dest_time(mode, reg, if i < 128 { Size::Word } else { Size::Long }) as u8
+        }
+    }
+}
+
 /// Destination cost of MOVE (beyond source EA and the base 4 cycles).
 /// Packed as 4-bit nibbles storing `cycles / 2` for mode index 0..=12.
-#[inline(always)]
 const fn move_dest_time(mode: u32, reg: u32, size: Size) -> u32 {
     const MOVE_DEST_BW: u64 = 0x0_0006_4542_2200;
     const MOVE_DEST_L: u64 = 0x0_0008_6764_4400;

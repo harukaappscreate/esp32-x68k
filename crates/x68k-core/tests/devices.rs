@@ -447,6 +447,8 @@ fn render_span_volatile_matches_render_span() {
     b.sprite_splits[1].regs[1] = 24; // y=8
     b.sprite_splits[1].regs[2] = (2 << 8) | 0;
     b.sprite_splits[1].regs[3] = 3;
+    b.sprite_splits[0].ctrl = b.sprite.ctrl;
+    b.sprite_splits[1].ctrl = b.sprite.ctrl;
     b.sprite_split_count = 2;
     for i in 0..40usize {
         let base = i * 4;
@@ -878,4 +880,308 @@ fn crtc_chained_r09_fires_twice_in_one_frame() {
     }
     assert!(fired2, "chained R09 raster IRQ must fire a second time in the same frame");
     assert_eq!(c.frame_count, 0, "both raster IRQs must occur within frame 0");
+}
+
+#[test]
+fn joystick_ports_read_active_low() {
+    use x68k_core::misc::{JOY_A, JOY_B, JOY_LEFT, JOY_UP};
+    let mut ppi = x68k_core::misc::Ppi::new();
+    assert_eq!((ppi.read(0), ppi.read(1)), (0xFF, 0xFF));
+    ppi.set_joy(0, JOY_UP | JOY_A);
+    ppi.set_joy(1, JOY_LEFT | JOY_B | 0x90);
+    assert_eq!(ppi.read(0), 0xDE);
+    assert_eq!(ppi.read(1), 0xBB, "the unused bits 4 and 7 stay 1");
+    ppi.set_joy(0, 0);
+    assert_eq!(ppi.read(0), 0xFF);
+}
+
+/// Long writes to GVRAM and the sprite registers must do the same as two
+/// word writes, in every screen mode and at every kind of address.
+#[test]
+fn long_writes_match_word_writes() {
+    let mut taken = 0;
+    for mode in 0..8u16 {
+        let (mut x, mut y) = (bus(), bus());
+        for b in [&mut x, &mut y] {
+            b.write_word(0xE80028, mode << 8).unwrap();
+        }
+        let mut seed = mode as u32 + 1;
+        let mut addrs = vec![
+            0xC00000, 0xC7FFFC, 0xC7FFFE, 0xC80000, 0xCFFFFC, 0xCFFFFE, 0xD00000, 0xD7FFFE, 0xDFFFFC, 0xDFFFFE,
+            0xEB0000, 0xEB03FC, 0xEB03FE, 0xEB0400, 0xEB07FC, 0xEB07FE, 0xEB0800, 0xEB080C, 0xEB8000, 0xBFFFFE,
+        ];
+        for _ in 0..3000 {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            addrs.push(0xC00000 + ((seed >> 8) & 0x1F_FFFE));
+        }
+        for a in addrs {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            if x.try_write_long_io(a, seed) {
+                taken += 1;
+                y.write_word(a, (seed >> 16) as u16).unwrap();
+                y.write_word(a + 2, seed as u16).unwrap();
+            }
+        }
+        assert!(x.mem.gvram == y.mem.gvram, "mode {mode}");
+        assert_eq!(x.sprite.regs, y.sprite.regs);
+        assert_eq!(x.sprite.ctrl, y.sprite.ctrl);
+        assert_eq!(x.sprite.pcg, y.sprite.pcg);
+    }
+    assert!(taken > 4000, "{taken}");
+}
+
+/// `hsync_stable_for` points exactly at the next change of the level.
+#[test]
+fn hsync_stable_for_finds_the_next_edge() {
+    let b = bus();
+    for dt in 0..3000u32 {
+        let n = b.crtc.hsync_stable_for(dt);
+        let level = b.crtc.hsync_at_offset(dt);
+        assert!((0..n).all(|i| b.crtc.hsync_at_offset(dt + i) == level), "{dt}");
+        assert_ne!(b.crtc.hsync_at_offset(dt + n), level, "{dt}");
+    }
+}
+
+/// Word and long writes to text VRAM must do the same as byte writes, with
+/// every combination of plane selection and bit mask, and keep the count of
+/// non-zero bytes per line right.
+#[test]
+fn tvram_word_and_long_writes_match_byte_writes() {
+    let mut longs = 0;
+    for r21 in 0..64u16 {
+        let r21 = (r21 & 0xF) << 4 | (r21 >> 4) << 8;
+        let (mut x, mut y) = (bus(), bus());
+        for b in [&mut x, &mut y] {
+            b.write_word(0xE8002A, r21).unwrap();
+            b.write_word(0xE8002E, 0x3CF1).unwrap();
+        }
+        let mut seed = r21 as u32 + 1;
+        for i in 0..4000u32 {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            let r = seed >> 8;
+            // A small area so that bytes are overwritten and cleared again.
+            let a = 0xE00000 + (r & 0x6_01FE) + if i % 16 == 0 { 0x1FE00 } else { 0 };
+            let v = [0, 0xFFFF_FFFF, 0x00FF_0000, seed, r & 0xFF][(r >> 19) as usize % 5];
+            if i % 3 == 0 {
+                x.write_word(a, v as u16).unwrap();
+                write8(&mut y, a, (v >> 8) as u8);
+                write8(&mut y, a + 1, v as u8);
+            } else {
+                if x.try_write_long_io(a, v) {
+                    longs += 1;
+                } else {
+                    x.write_word(a, (v >> 16) as u16).unwrap();
+                    x.write_word((a + 2) & 0xE7FFFF, v as u16).unwrap();
+                }
+                for (k, b) in v.to_be_bytes().into_iter().enumerate() {
+                    write8(&mut y, (a + k as u32) & 0xE7FFFF, b);
+                }
+            }
+        }
+        assert!(x.mem.tvram == y.mem.tvram, "R21 {r21:04x}");
+        assert!(x.mem.tvram_row_nz == y.mem.tvram_row_nz, "R21 {r21:04x}");
+        y.mem.rebuild_tvram_row_nz();
+        assert!(x.mem.tvram_row_nz == y.mem.tvram_row_nz, "R21 {r21:04x}: count");
+    }
+    assert!(longs > 10_000, "{longs}");
+}
+
+/// A bus showing only the sprite/BG layer, whose palette entry `n` (of the
+/// text/sprite half) is the colour `n * 2`, and a reader of the entry seen at
+/// a dot.
+fn bg_bus() -> X68kBus {
+    let mut b = bus();
+    for i in 0..256 {
+        b.vc.palette[256 + i] = (i as u16) << 1;
+    }
+    b.vc.r1 = 0x06E4;
+    b.vc.r2 = 0x40; // sprite/BG only
+    b
+}
+
+fn bg_dots(b: &X68kBus, y: u32, x0: u32, n: usize) -> Vec<u8> {
+    use x68k_core::render::{render_span, x68_to_rgb565};
+    let mut line = vec![0u16; n];
+    render_span(b, y, x0, &mut line);
+    line.iter()
+        .map(|&c| (0..=255u8).find(|&i| x68_to_rgb565((i as u16) << 1) == c).expect("a colour of the test palette"))
+        .collect()
+}
+
+/// BG with the 8x8 patterns of 256-dot modes, checked against values worked
+/// out by hand.
+#[test]
+fn bg_8x8_planes_flip_scroll_and_order() {
+    let mut b = bg_bus();
+    let w = |b: &mut X68kBus, a: u32, v: u16| b.write_word(a, v).unwrap();
+    // Pattern 5: line 0 = 1 2 3 4 5 6 7 8, line 7 = 9 0 0 0 0 0 0 A.
+    w(&mut b, 0xEB8000 + 5 * 32, 0x1234);
+    w(&mut b, 0xEB8000 + 5 * 32 + 2, 0x5678);
+    w(&mut b, 0xEB8000 + 5 * 32 + 28, 0x9000);
+    w(&mut b, 0xEB8000 + 5 * 32 + 30, 0x000A);
+    // BG0 uses the names at $EBE000, BG1 those at $EBC000; both on.
+    w(&mut b, 0xEB0808, 0x0200 | 1 << 1 | 1 | 1 << 3);
+    w(&mut b, 0xEB0810, 0x0000);
+    // BG0: column 0 plain (palette 2), column 1 H flip (3), column 2 V flip (4).
+    w(&mut b, 0xEBE000, 0x0205);
+    w(&mut b, 0xEBE002, 0x4305);
+    w(&mut b, 0xEBE004, 0x8405);
+    assert_eq!(
+        bg_dots(&b, 0, 0, 24),
+        [
+            0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, // plain
+            0x38, 0x37, 0x36, 0x35, 0x34, 0x33, 0x32, 0x31, // H flip
+            0x49, 0, 0, 0, 0, 0, 0, 0x4A, // V flip: line 7
+        ]
+    );
+    // BG1 (palette 5) fills the gaps of BG0 but does not cover it.
+    w(&mut b, 0xEBC004, 0x0505);
+    assert_eq!(bg_dots(&b, 0, 16, 8), [0x49, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x4A]);
+    // Scroll: the dot (x + sx, y + sy) of the plane, which wraps at 512.
+    w(&mut b, 0xEB0800, 0x1FE); // BG0 X = 510
+    w(&mut b, 0xEB0802, 0x1F9); // BG0 Y = 505: line 7 is the first of the map
+    w(&mut b, 0xEBC004, 0);
+    assert_eq!(bg_dots(&b, 7, 0, 6), [0, 0, 0x21, 0x22, 0x23, 0x24]);
+    // Sprite 0 at the same place, solid colour 1, palette 6.
+    for i in 0..64 {
+        w(&mut b, 0xEB8000 + 2 * 128 + i * 2, 0x1111); // 16x16 pattern 2
+    }
+    w(&mut b, 0xEB0800, 0);
+    w(&mut b, 0xEB0802, 0);
+    w(&mut b, 0xEBC000 + 4, 0x0505); // BG1 under the gap at x = 17..23
+    w(&mut b, 0xEB0000, 16 + 16); // x = 16
+    w(&mut b, 0xEB0002, 16);
+    w(&mut b, 0xEB0004, 0x0602);
+    for (prw, dots) in [
+        (3, [0x61, 0x61]), // in front of both
+        (2, [0x49, 0x61]), // behind BG0, in front of BG1
+        (1, [0x49, 0x52]), // behind both
+        (0, [0x49, 0x52]), // hidden
+    ] {
+        w(&mut b, 0xEB0006, prw);
+        assert_eq!(bg_dots(&b, 0, 16, 2), dots, "priority {prw}");
+    }
+    // A sprite behind the planes still hides those with higher numbers.
+    w(&mut b, 0xEB0006, 1);
+    w(&mut b, 0xEB0008, 16 + 16);
+    w(&mut b, 0xEB000A, 16);
+    w(&mut b, 0xEB000C, 0x0702);
+    w(&mut b, 0xEB000E, 3);
+    assert_eq!(bg_dots(&b, 0, 16, 2), [0x49, 0x52]);
+    // Everything off.
+    w(&mut b, 0xEB0808, 0x000B);
+    assert_eq!(bg_dots(&b, 0, 0, 24), [0; 24]);
+}
+
+/// 512-dot modes: 16x16 patterns like those of the sprites, BG0 only.
+#[test]
+fn bg_16x16_uses_sprite_patterns() {
+    let mut b = bg_bus();
+    let w = |b: &mut X68kBus, a: u32, v: u16| b.write_word(a, v).unwrap();
+    // Pattern 3, line 9: upper-left cell comes first, then lower left, upper
+    // right, lower right.
+    let line9 = 0xEB8000 + 3 * 128 + 9 * 4;
+    w(&mut b, line9, 0x1234);
+    w(&mut b, line9 + 2, 0x5678);
+    w(&mut b, line9 + 64, 0x9ABC);
+    w(&mut b, line9 + 66, 0xDEF1);
+    w(&mut b, 0xEB0808, 0x0200 | 1 | 1 << 3 | 1 << 4);
+    w(&mut b, 0xEB0810, 0x0001);
+    w(&mut b, 0xEBC000 + 63 * 128 + 63 * 2, 0x0203); // last name of BG0
+    w(&mut b, 0xEBE000, 0x0503); // BG1 must not appear
+    w(&mut b, 0xEB0800, 1023 - 15);
+    w(&mut b, 0xEB0802, 1023 - 15);
+    let plain = [0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F, 0x21, 0, 0];
+    assert_eq!(bg_dots(&b, 9, 0, 18), plain);
+    w(&mut b, 0xEBC000 + 63 * 128 + 63 * 2, 0xC203); // both flips
+    let mut flipped = plain;
+    flipped[..16].reverse();
+    assert_eq!(bg_dots(&b, 15 - 9, 0, 18), flipped);
+}
+
+/// The fast version for the ESP32 must draw the same as the plain one, for
+/// random patterns, maps, sprites, scrolls, priorities and splits.
+#[test]
+fn bg_volatile_matches_plain() {
+    use x68k_core::render::{render_span, render_span_volatile, VideoState};
+    let mut b = bus();
+    let mut seed = 1u32;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    for c in b.vc.palette.iter_mut() {
+        *c = rnd() as u16;
+    }
+    // Sparse text and graphics so that the BG shows through.
+    for _ in 0..6000 {
+        let (o, v) = (rnd() as usize % 0x80000, rnd() as u8);
+        b.mem.set_tvram_byte(o, v);
+    }
+    for i in 0..0x80000 {
+        b.mem.gvram[i] = if rnd() % 3 == 0 { rnd() as u8 } else { 0 };
+    }
+    let (mut drawn, mut both) = (0, 0);
+    for round in 0..400u32 {
+        // Patterns: mostly gaps, some solid.
+        for i in (0..0x8000).step_by(4) {
+            let v = match rnd() % 4 {
+                0 => rnd(),
+                1 => rnd() & 0xF00F_00F0,
+                _ => 0,
+            };
+            b.sprite.pcg[i..i + 4].copy_from_slice(&v.to_be_bytes());
+        }
+        let n = [0, 8, 128][round as usize % 3];
+        for i in 0..128 {
+            b.sprite.regs[i * 4] = (rnd() % 300) as u16;
+            b.sprite.regs[i * 4 + 1] = (rnd() % 60) as u16;
+            b.sprite.regs[i * 4 + 2] = rnd() as u16 & 0xCFFF;
+            b.sprite.regs[i * 4 + 3] = if i < n { rnd() as u16 & 3 } else { 0 };
+        }
+        for r in 0..4 {
+            b.sprite.ctrl[r] = rnd() as u16 & 0x3FF;
+        }
+        b.sprite.ctrl[4] = (rnd() as u16 & 0x3F) | if rnd() % 8 != 0 { 0x200 } else { 0 };
+        b.sprite.ctrl[8] = if rnd() % 3 == 0 { 0x15 } else { 0x10 };
+        b.sprite_split_count = (rnd() % 3) as u8;
+        for i in 0..2usize {
+            b.sprite_splits[i].y = 10 + i as u16 * 12;
+            b.sprite_splits[i].regs.copy_from_slice(&b.sprite.regs[..512]);
+            b.sprite_splits[i].ctrl = b.sprite.ctrl;
+            b.sprite_splits[i].ctrl[0] = rnd() as u16 & 0x3FF;
+            b.sprite_splits[i].ctrl[3] = rnd() as u16 & 0x3FF;
+        }
+        b.vc.r1 = rnd() as u16 & 0x3FFF;
+        b.vc.r2 = if round % 4 == 0 { 0x40 } else { rnd() as u16 & 0x7F | 0x40 };
+        b.crtc.regs[20] = ((rnd() % 8) as u16) << 8 | 0x10;
+        for r in 10..20 {
+            b.crtc.regs[r] = rnd() as u16 & 0x3FF;
+        }
+        let vs = VideoState::from_bus(&b);
+        for _ in 0..4 {
+            let (y, x0) = (rnd() % 48, [0, rnd() % 40][rnd() as usize % 2]);
+            let len = [256, 512, 1 + rnd() as usize % 300, 768][rnd() as usize % 4];
+            let (mut exp, mut act) = (vec![0u16; len], vec![0u16; len]);
+            render_span(&b, y, x0, &mut exp);
+            unsafe {
+                render_span_volatile(
+                    &vs,
+                    b.mem.tvram.as_ptr(),
+                    b.mem.gvram.as_ptr(),
+                    b.sprite.pcg.as_ptr(),
+                    y,
+                    x0,
+                    &mut act,
+                )
+            };
+            assert!(exp == act, "round {round} y={y} x0={x0} len={len}");
+            let ctrl = b.sprite.ctrl[4];
+            drawn += (ctrl & 0x200 != 0 && ctrl & 9 != 0) as u32;
+            both += (ctrl & 0x209 == 0x209) as u32;
+        }
+    }
+    assert!(drawn > 700 && both > 200, "{drawn} {both}");
 }

@@ -22,12 +22,14 @@ pub const MAX_SPRITE_SPLITS: usize = 12;
 #[derive(Clone)]
 pub struct SpriteSplit {
     pub y: u16,
+    /// Sprite registers and BG scroll/control used above line `y`.
     pub regs: [u16; 512],
+    pub ctrl: [u16; 9],
 }
 
 impl SpriteSplit {
     pub fn empty() -> Self {
-        Self { y: 0, regs: [0; 512] }
+        Self { y: 0, regs: [0; 512], ctrl: [0; 9] }
     }
 }
 
@@ -76,6 +78,46 @@ impl Memory {
             } else if v == 0 {
                 self.tvram_row_nz[row] -= 1;
             }
+        }
+    }
+
+    /// Word at the even offset `o`, except the bits set in `keep`.
+    #[inline(always)]
+    fn set_tvram_word(&mut self, o: usize, v: u16, keep: u16) {
+        if let Some(d) = self.tvram.get_mut(o..o + 2) {
+            let old = [d[0], d[1]];
+            let new = ((u16::from_be_bytes(old) & keep) | (v & !keep)).to_be_bytes();
+            if old != new {
+                d[0] = new[0];
+                d[1] = new[1];
+                self.count_tvram_row(o, &old, &new);
+            }
+        }
+    }
+
+    /// Long word at offset `o` (a multiple of 4, in an aligned `tvram`);
+    /// `v` and `keep` are in memory order.
+    #[inline(always)]
+    fn set_tvram_long(&mut self, o: usize, v: u32, keep: u32) {
+        if let Some(d) = self.tvram.get_mut(o..o + 4) {
+            let p = d.as_mut_ptr() as *mut u32;
+            debug_assert!(p.is_aligned());
+            // SAFETY: 4 bytes inside `tvram`, aligned as the caller checks.
+            let old = unsafe { p.read() };
+            let new = (old & keep) | (v & !keep);
+            if old != new {
+                unsafe { p.write(new) };
+                self.count_tvram_row(o, &old.to_ne_bytes(), &new.to_ne_bytes());
+            }
+        }
+    }
+
+    /// Update the number of non-zero bytes of the line of `o`.
+    #[inline(always)]
+    fn count_tvram_row(&mut self, o: usize, old: &[u8], new: &[u8]) {
+        let count = |b: &[u8]| b.iter().map(|&b| (b != 0) as u16).sum::<u16>();
+        if let Some(n) = self.tvram_row_nz.get_mut((o & 0x1FFFF) >> 7) {
+            *n = n.wrapping_add(count(new)).wrapping_sub(count(old));
         }
     }
 
@@ -245,15 +287,16 @@ impl X68kBus {
         }
     }
 
+    /// Sprite registers and BG scroll/control that apply to line `y`.
     #[inline]
-    pub fn sprite_regs_for_line(&self, y: u32) -> &[u16] {
+    pub fn sprite_state_for_line(&self, y: u32) -> (&[u16], &[u16; 9]) {
         let n = self.sprite_split_count as usize;
-        for i in 0..n {
-            if y < self.sprite_splits[i].y as u32 {
-                return &self.sprite_splits[i].regs;
+        for s in &self.sprite_splits[..n] {
+            if y < s.y as u32 {
+                return (&s.regs, &s.ctrl);
             }
         }
-        &self.sprite.regs[..512]
+        (&self.sprite.regs[..512], &self.sprite.ctrl)
     }
 
     #[inline]
@@ -356,6 +399,7 @@ impl X68kBus {
     }
 
     /// Process every device event due at `now`.
+    #[inline(never)]
     #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
     pub fn process_events(&mut self, now: u64) {
         self.stats.event_wakeups += 1;
@@ -375,6 +419,7 @@ impl X68kBus {
                 if sy > 0 && idx < MAX_SPRITE_SPLITS && (idx == 0 || sy > self.sprite_splits[idx - 1].y) {
                     self.sprite_splits[idx].y = sy;
                     self.sprite_splits[idx].regs.copy_from_slice(&self.sprite.regs[..512]);
+                    self.sprite_splits[idx].ctrl = self.sprite.ctrl;
                     self.sprite_split_count = (idx + 1) as u8;
                 }
             }
@@ -493,35 +538,95 @@ impl X68kBus {
         }
     }
 
-    #[inline]
-    fn tvram_write_byte(&mut self, off: u32, v: u8) {
-        let r21 = self.crtc.regs[21];
-        let mask = if r21 & 0x200 != 0 {
-            let r23 = self.crtc.regs[23];
-            if off & 1 == 0 {
-                (r23 >> 8) as u8
-            } else {
-                r23 as u8
-            }
-        } else {
-            0
-        };
-        let mem = &mut self.mem;
-        let mut put = |o: usize| {
-            let nv = (mem.tvram[o] & mask) | (v & !mask);
-            mem.set_tvram_byte(o, nv);
-        };
-        if r21 & 0x100 != 0 {
-            let planes = (r21 >> 4) & 0xF;
-            let local = (off & 0x1FFFF) as usize;
-            for p in 0..4 {
-                if planes & (1 << p) != 0 {
-                    put(p * 0x20000 + local);
+    /// Two pixels at once, if they are on the same page.
+    #[inline(always)]
+    fn gvram_write_pair(&mut self, off: u32, hi: u16, lo: u16) -> bool {
+        let mode = self.gv_mode();
+        let g = &mut self.mem.gvram;
+        if mode == 1 {
+            // 256 colours, 2 pages: one byte per pixel, one page after the
+            // other, so the index is just the word number.
+            let i = (off >> 1) as usize;
+            return match g.get_mut(i..i + 2) {
+                Some(b) => {
+                    b[0] = hi as u8;
+                    b[1] = lo as u8;
+                    true
                 }
-            }
-        } else {
-            put(off as usize);
+                None => false,
+            };
         }
+        let page = (off >> 19) as usize;
+        let i = ((off & 0x7FFFF) >> 1) as usize;
+        if mode != 0 || i == 0x3FFFF {
+            return false;
+        }
+        // 16 colours, 4 pages: two pages share a byte.
+        let sh = (page & 1) * 4;
+        let keep = !(0x0F << sh);
+        let i = ((page >> 1) << 18) + i;
+        if let Some(b) = g.get_mut(i..i + 2) {
+            b[0] = (b[0] & keep) | ((hi as u8 & 0x0F) << sh);
+            b[1] = (b[1] & keep) | ((lo as u8 & 0x0F) << sh);
+        }
+        true
+    }
+
+    /// Bits of a text VRAM word that a write leaves alone (CRTC R21 bit 9,
+    /// R23), and the planes written at once (R21 bit 8; 0 = only the plane
+    /// of the address).
+    #[inline(always)]
+    fn tvram_access(&self) -> (u16, u32) {
+        let r21 = self.crtc.regs[21] as u32;
+        let keep = if r21 & 0x200 != 0 { self.crtc.regs[23] } else { 0 };
+        let planes = if r21 & 0x100 != 0 { (r21 >> 4) & 0xF } else { 0 };
+        (keep, if r21 & 0x100 != 0 && planes == 0 { 0x10 } else { planes })
+    }
+
+    /// Call `f` with the offset of each plane to write.
+    #[inline(always)]
+    fn tvram_planes(off: u32, planes: u32, mut f: impl FnMut(usize)) {
+        if planes == 0 {
+            return f(off as usize);
+        }
+        let local = (off & 0x1FFFF) as usize;
+        for p in 0..4 {
+            if planes & (1 << p) != 0 {
+                f(p * 0x20000 + local);
+            }
+        }
+    }
+
+    fn tvram_write_byte(&mut self, off: u32, v: u8) {
+        let (keep, planes) = self.tvram_access();
+        let keep = if off & 1 == 0 { (keep >> 8) as u8 } else { keep as u8 };
+        let mem = &mut self.mem;
+        Self::tvram_planes(off, planes, |o| {
+            let nv = (mem.tvram[o] & keep) | (v & !keep);
+            mem.set_tvram_byte(o, nv);
+        });
+    }
+
+    #[inline(always)]
+    fn tvram_write_word(&mut self, off: u32, v: u16) {
+        let (keep, planes) = self.tvram_access();
+        let mem = &mut self.mem;
+        Self::tvram_planes(off, planes, |o| mem.set_tvram_word(o, v, keep));
+    }
+
+    /// `false`: write it word by word (an odd word address or the end of a
+    /// line).
+    #[inline(always)]
+    fn tvram_write_long(&mut self, off: u32, v: u32) -> bool {
+        if off & 3 != 0 || self.mem.tvram.as_ptr() as usize & 3 != 0 {
+            return false;
+        }
+        let (keep, planes) = self.tvram_access();
+        let keep = (((keep as u32) << 16) | keep as u32).to_be();
+        let v = v.to_be();
+        let mem = &mut self.mem;
+        Self::tvram_planes(off, planes, |o| mem.set_tvram_long(o, v, keep));
+        true
     }
 
     #[cold]
@@ -1030,8 +1135,7 @@ impl X68kBus {
             }
             0xE00000..=0xE7FFFF => {
                 let off = addr - 0xE00000;
-                self.tvram_write_byte(off, (val >> 8) as u8);
-                self.tvram_write_byte(off + 1, val as u8);
+                self.tvram_write_word(off, val);
                 Ok(())
             }
             0xE80000..=0xE83FFF => {
@@ -1079,26 +1183,23 @@ impl m68k::Bus for X68kBus {
 
     #[inline(always)]
     fn read_byte_at(&mut self, addr: u32, delta: u32) -> Result<u8, BusError> {
-        if addr < self.fast_ram_read_limit {
-            return Ok(unsafe { *self.fast_ram_ptr.add(addr as usize) });
+        match self.try_read_byte_fast(addr) {
+            Some(v) => Ok(v),
+            None => self.read_byte_slow(addr, delta),
         }
-        self.read_byte_slow(addr, delta)
     }
 
     #[inline(always)]
     fn read_word_at(&mut self, addr: u32, delta: u32) -> Result<u16, BusError> {
-        if addr < self.fast_ram_read_limit {
-            debug_assert!(addr & 1 == 0);
-            let w = unsafe { (self.fast_ram_ptr.add(addr as usize) as *const u16).read() };
-            return Ok(u16::from_be(w));
+        match self.try_read_word_fast(addr) {
+            Some(v) => Ok(v),
+            None => self.read_word_slow(addr, delta),
         }
-        self.read_word_slow(addr, delta)
     }
 
     #[inline(always)]
     fn write_byte_at(&mut self, addr: u32, val: u8, delta: u32) -> Result<(), BusError> {
-        if addr < self.fast_ram_write_limit {
-            unsafe { *self.fast_ram_ptr.add(addr as usize) = val };
+        if self.try_write_byte_fast(addr, val) {
             return Ok(());
         }
         self.write_byte_slow(addr, val, delta)
@@ -1106,20 +1207,30 @@ impl m68k::Bus for X68kBus {
 
     #[inline(always)]
     fn write_word_at(&mut self, addr: u32, val: u16, delta: u32) -> Result<(), BusError> {
-        if addr < self.fast_ram_write_limit {
-            debug_assert!(addr & 1 == 0);
-            unsafe { (self.fast_ram_ptr.add(addr as usize) as *mut u16).write(val.to_be()) };
+        if self.try_write_word_fast(addr, val) {
             return Ok(());
         }
         self.write_word_slow(addr, val, delta)
+    }
+
+    // Main memory. Words are put together from bytes: on Xtensa this is
+    // shorter than swapping a 16-bit value (and the same on a PC, where the
+    // compiler finds the swap instruction).
+
+    #[inline(always)]
+    fn try_read_byte_fast(&self, addr: u32) -> Option<u8> {
+        if addr < self.fast_ram_read_limit {
+            return Some(unsafe { *self.fast_ram_ptr.add(addr as usize) });
+        }
+        None
     }
 
     #[inline(always)]
     fn try_read_word_fast(&self, addr: u32) -> Option<u16> {
         if addr < self.fast_ram_read_limit {
             debug_assert!(addr & 1 == 0);
-            let w = unsafe { (self.fast_ram_ptr.add(addr as usize) as *const u16).read() };
-            return Some(u16::from_be(w));
+            let p = unsafe { &*(self.fast_ram_ptr.add(addr as usize) as *const [u8; 2]) };
+            return Some(((p[0] as u16) << 8) | p[1] as u16);
         }
         None
     }
@@ -1128,24 +1239,60 @@ impl m68k::Bus for X68kBus {
     fn try_read_long_fast(&mut self, addr: u32) -> Option<u32> {
         if addr + 2 < self.fast_ram_read_limit {
             debug_assert!(addr & 1 == 0);
-            let p = unsafe { self.fast_ram_ptr.add(addr as usize) as *const u16 };
-            let hi = u16::from_be(unsafe { p.read() }) as u32;
-            let lo = u16::from_be(unsafe { p.add(1).read() }) as u32;
-            return Some((hi << 16) | lo);
+            let p = unsafe { self.fast_ram_ptr.add(addr as usize) };
+            if cfg!(target_arch = "xtensa") {
+                // Volatile, or the compiler turns this into a little endian
+                // read and a (longer) swap.
+                let b = |i: usize| unsafe { p.add(i).read_volatile() } as u32;
+                return Some((((((b(0) << 8) | b(1)) << 8) | b(2)) << 8) | b(3));
+            }
+            return Some(u32::from_be_bytes(unsafe { *(p as *const [u8; 4]) }));
         }
         None
+    }
+
+    #[inline(always)]
+    fn try_write_byte_fast(&mut self, addr: u32, val: u8) -> bool {
+        if addr < self.fast_ram_write_limit {
+            unsafe { *self.fast_ram_ptr.add(addr as usize) = val };
+            return true;
+        }
+        false
+    }
+
+    #[inline(always)]
+    fn try_write_word_fast(&mut self, addr: u32, val: u16) -> bool {
+        if addr < self.fast_ram_write_limit {
+            debug_assert!(addr & 1 == 0);
+            unsafe { *(self.fast_ram_ptr.add(addr as usize) as *mut [u8; 2]) = val.to_be_bytes() };
+            return true;
+        }
+        false
     }
 
     #[inline(always)]
     fn try_write_long_fast(&mut self, addr: u32, val: u32) -> bool {
         if addr + 2 < self.fast_ram_write_limit {
             debug_assert!(addr & 1 == 0);
-            let p = unsafe { self.fast_ram_ptr.add(addr as usize) as *mut u16 };
-            unsafe {
-                p.write(((val >> 16) as u16).to_be());
-                p.add(1).write((val as u16).to_be());
-            }
+            unsafe { *(self.fast_ram_ptr.add(addr as usize) as *mut [u8; 4]) = val.to_be_bytes() };
             return true;
+        }
+        false
+    }
+
+    /// Sprite registers, text VRAM and the common GVRAM modes.
+    #[inline(never)]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
+    fn try_write_long_io(&mut self, addr: u32, val: u32) -> bool {
+        let (hi, lo) = ((val >> 16) as u16, val as u16);
+        if addr >> 21 == 0xC00000 >> 21 {
+            return self.gvram_write_pair(addr & 0x1F_FFFF, hi, lo);
+        }
+        if addr >> 19 == 0xE00000 >> 19 {
+            return self.tvram_write_long(addr & 0x7_FFFF, val);
+        }
+        if addr >> 11 == 0xEB0000 >> 11 {
+            return self.sprite.write_reg_pair(addr, hi, lo);
         }
         false
     }
@@ -1180,6 +1327,34 @@ impl m68k::Bus for X68kBus {
         }
     }
 
+    /// Everything here only changes in `process_events` (between slices) or
+    /// by a write of the CPU, except the H-SYNC input of the MFP, which is
+    /// computed from the time of the read.
+    fn stable_until(&self, addr: u32, size: u32, bit: Option<u32>, delta: u32) -> (u32, bool) {
+        if addr & 1 != 0 && size > 1 {
+            return (0, false); // address error
+        }
+        if addr + size <= self.ram_size {
+            return (if self.rom_overlay { 0 } else { u32::MAX }, false);
+        }
+        match addr {
+            0xE88001 if size == 1 => {
+                if self.mfp.hsync_irq_enabled() {
+                    (0, false) // each edge may request an interrupt
+                } else if matches!(bit, Some(b) if b != 7) {
+                    // The H-SYNC level is latched by each read.
+                    (u32::MAX, true)
+                } else {
+                    let left = self.crtc.hsync_stable_for(self.slice_frame_off.wrapping_add(delta));
+                    (delta.saturating_add(left), true)
+                }
+            }
+            0xE90003 | 0xE9A001 | 0xE9A003 if size == 1 => (u32::MAX, false),
+            0xFE0000..=0xFFFFFF => (u32::MAX, false),
+            _ => (0, false),
+        }
+    }
+
     #[inline(always)]
     fn start_slice(&mut self, base: u64, span: u32) {
         self.slice_base = base;
@@ -1187,6 +1362,7 @@ impl m68k::Bus for X68kBus {
         self.slice_frame_off = self.crtc.frame_offset(base);
     }
 
+    const LIMIT_WITHIN_SLICE: bool = true;
     #[inline(always)]
     fn slice_limit(&self) -> u32 {
         self.slice_limit

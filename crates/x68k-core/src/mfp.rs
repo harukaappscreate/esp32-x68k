@@ -238,6 +238,11 @@ impl Mfp {
         (val, raised)
     }
 
+    /// Can an edge of the H-SYNC input (GPIP7) request an interrupt?
+    pub fn hsync_irq_enabled(&self) -> bool {
+        self.ddr & 0x80 == 0 && self.ier & (1 << CH_GPIP7) != 0
+    }
+
     /// The 68901 XORs each input with its AER bit and interrupts on a
     /// 1 -> 0 transition of the result.
     #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]

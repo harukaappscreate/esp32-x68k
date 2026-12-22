@@ -1,5 +1,4 @@
-//! Screen composition: text, sprite, and graphic planes to RGB565.
-//! (BG layers come later.)
+//! Screen composition: text, sprite/BG, and graphic planes to RGB565.
 //!
 //! Copyright (c) 2026 haruka_apps. MIT License.
 //!
@@ -131,10 +130,85 @@ pub fn palette_to_rgb565(vc_palette: &[u16; 512], out: &mut [u16; 512]) {
     }
 }
 
-/// Rasterize CYNTHIA sprites for one horizontal span `[x0, x0 + out.len())` on line `y`.
-/// `out` holds `0` for transparent or `(pal_blk << 4) | color` (`color` 1..15) indexing
-/// `pal[256 + val]`.
-fn raster_sprites(regs: &[u16], pcg: &[u8], y: u32, x0: u32, out: &mut [u8]) {
+/// One BG plane as set by the CYNTHIA control registers ($EB0800-$EB0811).
+///
+/// A plane is a map of 64x64 patterns. In 256-dot modes a pattern is 8x8
+/// dots and there are two planes; in 512-dot modes it is 16x16 dots (laid out
+/// like a sprite) and only BG0 exists.
+#[derive(Clone, Copy)]
+struct BgPlane {
+    /// Offset of the name table in `pcg`: $EBC000 or $EBE000.
+    names: usize,
+    sx: u32,
+    sy: u32,
+    /// log2 of the pattern size in dots: 3 or 4.
+    shift: u32,
+}
+
+impl BgPlane {
+    /// Plane `n` (0 or 1), if it is switched on.
+    #[inline(always)]
+    fn from_ctrl(ctrl: &[u16; 9], n: usize) -> Option<BgPlane> {
+        let bits = ctrl[4] >> (n * 3);
+        let large = ctrl[8] & 3 != 0;
+        if bits & 1 == 0 || (large && n == 1) {
+            return None;
+        }
+        Some(BgPlane {
+            names: if bits & 2 != 0 { 0x6000 } else { 0x4000 },
+            sx: ctrl[n * 2] as u32,
+            sy: ctrl[n * 2 + 1] as u32,
+            shift: if large { 4 } else { 3 },
+        })
+    }
+
+    /// Dot (`x`, `y`) of the screen: `0` for transparent or
+    /// `(pal_blk << 4) | color`. Plain version of [`raster_bg_volatile`].
+    fn pixel(&self, pcg: &[u8], x: u32, y: u32) -> u8 {
+        let size = 1u32 << self.shift;
+        let bx = (x + self.sx) & (64 * size - 1);
+        let by = (y + self.sy) & (64 * size - 1);
+        let at = self.names + ((by >> self.shift) * 64 + (bx >> self.shift)) as usize * 2;
+        let (attr, pat) = (pcg[at], pcg[at + 1] as usize);
+        let px = if attr & 0x40 != 0 { size - 1 - (bx & (size - 1)) } else { bx & (size - 1) };
+        let py = if attr & 0x80 != 0 { size - 1 - (by & (size - 1)) } else { by & (size - 1) };
+        // 16x16: upper left, lower left, upper right, lower right 8x8 cell.
+        let cell = (pat << (self.shift * 2 - 1)) + ((px >> 3) << 6) as usize;
+        let b = pcg[(cell + (py * 4 + ((px & 7) >> 1)) as usize) & 0x7FFF];
+        let c = if px & 1 == 0 { b >> 4 } else { b & 0xF };
+        if c != 0 {
+            ((attr & 0xF) << 4) | c
+        } else {
+            0
+        }
+    }
+}
+
+/// Rasterize CYNTHIA sprites and BG planes for one horizontal span
+/// `[x0, x0 + out.len())` on line `y`. `out` holds `0` for transparent or
+/// `(pal_blk << 4) | color` (`color` 1..15) indexing `pal[256 + val]`.
+///
+/// Where sprites overlap, the lowest number wins, and only then its priority
+/// (register 3) puts it behind both planes (1), between them (2) or in front
+/// (3): a sprite hidden by a plane still hides the sprites with higher
+/// numbers.
+fn raster_sprites_bg(regs: &[u16], ctrl: &[u16; 9], pcg: &[u8], y: u32, x0: u32, out: &mut [u8]) {
+    let mut pri = vec![0u8; out.len()];
+    raster_sprites(regs, pcg, y, x0, out, &mut pri);
+    let bg = [BgPlane::from_ctrl(ctrl, 0), BgPlane::from_ctrl(ctrl, 1)];
+    for (i, (px, pri)) in out.iter_mut().zip(pri).enumerate() {
+        let dot = |n: usize| bg[n].map_or(0, |p| p.pixel(pcg, x0 + i as u32, y));
+        let front_to_back = match pri {
+            1 => [dot(0), dot(1), *px],
+            2 => [dot(0), *px, dot(1)],
+            _ => [*px, dot(0), dot(1)],
+        };
+        *px = front_to_back.into_iter().find(|&c| c != 0).unwrap_or(0);
+    }
+}
+
+/// The sprites alone; `pri` gets the priority field of the sprite at each dot.
+fn raster_sprites(regs: &[u16], pcg: &[u8], y: u32, x0: u32, out: &mut [u8], pri: &mut [u8]) {
     let len = out.len() as i32;
     let x0_i = x0 as i32;
     let x1_i = x0_i + len;
@@ -181,6 +255,7 @@ fn raster_sprites(regs: &[u16], pcg: &[u8], y: u32, x0: u32, out: &mut [u8]) {
             let c = if px & 1 == 0 { b >> 4 } else { b & 0x0F };
             if c != 0 {
                 out[dst_idx] = pal_hi | c;
+                pri[dst_idx] = (regs[base + 3] & 3) as u8;
             }
         }
     }
@@ -192,7 +267,8 @@ pub fn render_span(bus: &X68kBus, y: u32, x0: u32, out: &mut [u16]) {
     let crtc = &bus.crtc;
     let r2 = vc.r2;
     let text_on = r2 & 0x20 != 0;
-    let sp_on = (r2 & 0x40 != 0) && (bus.sprite.ctrl[4] & 0x0200 != 0);
+    let (sp_regs, sp_ctrl) = bus.sprite_state_for_line(y);
+    let sp_on = (r2 & 0x40 != 0) && (sp_ctrl[4] & 0x0200 != 0);
     let gr_on = r2 & 0x1F;
     let pal = &vc.palette;
     let layers = layer_order(vc.r1);
@@ -215,7 +291,7 @@ pub fn render_span(bus: &X68kBus, y: u32, x0: u32, out: &mut [u16]) {
     let sp_len = out.len().min(sp_buf.len());
     let sp_buf = &mut sp_buf[..sp_len];
     if sp_on {
-        raster_sprites(bus.sprite_regs_for_line(y), &bus.sprite.pcg, y, x0, sp_buf);
+        raster_sprites_bg(sp_regs, sp_ctrl, &bus.sprite.pcg, y, x0, sp_buf);
     }
 
     for (xi, px) in out.iter_mut().enumerate() {
@@ -373,6 +449,7 @@ impl VideoState {
         for i in 0..sc as usize {
             self.sprite_splits[i].y = bus.sprite_splits[i].y;
             self.sprite_splits[i].regs.copy_from_slice(&bus.sprite_splits[i].regs);
+            self.sprite_splits[i].ctrl = bus.sprite_splits[i].ctrl;
         }
         let nz = &bus.mem.tvram_row_nz;
         for w in 0..32 {
@@ -403,18 +480,21 @@ impl VideoState {
         for i in 0..sc as usize {
             self.sprite_splits[i].y = other.sprite_splits[i].y;
             self.sprite_splits[i].regs.copy_from_slice(&other.sprite_splits[i].regs);
+            self.sprite_splits[i].ctrl = other.sprite_splits[i].ctrl;
         }
         self.tvram_nonempty = other.tvram_nonempty;
         self.screen_w = other.screen_w;
         self.screen_h = other.screen_h;
     }
 
+    /// Sprite registers and BG scroll/control of a band between splits.
     #[inline(always)]
-    pub fn sprite_regs_for_band(&self, band: usize) -> &[u16; 512] {
+    pub fn sprite_state_for_band(&self, band: usize) -> (&[u16; 512], &[u16; 9]) {
         if band < self.sprite_split_count as usize {
-            &self.sprite_splits[band].regs
+            let s = &self.sprite_splits[band];
+            (&s.regs, &s.ctrl)
         } else {
-            &self.sprite_regs
+            (&self.sprite_regs, &self.sprite_ctrl)
         }
     }
 
@@ -427,15 +507,11 @@ impl VideoState {
         }
     }
 
+    /// The band that line `y` belongs to.
     #[inline]
-    pub fn sprite_regs_for_line(&self, y: u32) -> &[u16; 512] {
+    pub fn band_for_line(&self, y: u32) -> usize {
         let n = self.sprite_split_count as usize;
-        for i in 0..n {
-            if y < self.sprite_splits[i].y as u32 {
-                return &self.sprite_splits[i].regs;
-            }
-        }
-        &self.sprite_regs
+        self.sprite_splits[..n].iter().position(|s| y < s.y as u32).unwrap_or(n)
     }
 }
 
@@ -446,7 +522,7 @@ struct ActiveSprite {
     sy: i16,
     pat_base: u16,
     pal_hi: u8,
-    flags: u8, // bit 0 = hflip, bit 1 = vflip
+    flags: u8, // bit 0 = hflip, bit 1 = vflip, bits 2-3 = priority against BG
 }
 
 impl ActiveSprite {
@@ -456,29 +532,37 @@ impl ActiveSprite {
 /// Active sprite list filtered once per frame/split from CYNTHIA sprite registers
 /// and bucketed into 16 horizontal strips (16 px tall each for `y = 0..256`).
 pub struct SpriteList {
-    pub count: usize,
+    count: usize,
     items: [ActiveSprite; 128],
     strip_counts: [u8; 16],
     strip_idx: [[u8; 32]; 16],
     overflow: bool,
+    /// Sprites and BG are switched on ($EB0808 bit 9).
+    display: bool,
+    bg: [Option<BgPlane>; 2],
 }
 
 impl SpriteList {
     #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
-    pub fn from_regs(regs: &[u16; 512]) -> Self {
+    pub fn from_state(vs: &VideoState, band: usize) -> Self {
         let mut list = Self {
             count: 0,
             items: [ActiveSprite::EMPTY; 128],
             strip_counts: [0; 16],
             strip_idx: [[0; 32]; 16],
             overflow: false,
+            display: false,
+            bg: [None; 2],
         };
-        list.load_regs(regs);
+        list.load_state(vs, band);
         list
     }
 
     #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
-    pub fn load_regs(&mut self, regs: &[u16; 512]) {
+    pub fn load_state(&mut self, vs: &VideoState, band: usize) {
+        let (regs, ctrl) = vs.sprite_state_for_band(band);
+        self.display = ctrl[4] & 0x0200 != 0;
+        self.bg = [BgPlane::from_ctrl(ctrl, 0), BgPlane::from_ctrl(ctrl, 1)];
         self.count = 0;
         self.strip_counts = [0; 16];
         self.overflow = false;
@@ -493,7 +577,7 @@ impl SpriteList {
             let attr = regs[base + 2];
             let pat_base = (attr & 0xFF) << 7;
             let pal_hi = (((attr >> 8) & 0xF) as u8) << 4;
-            let mut flags = 0u8;
+            let mut flags = ((regs[base + 3] & 3) as u8) << 2;
             if (attr & 0x4000) != 0 {
                 flags |= 1;
             }
@@ -528,6 +612,135 @@ impl SpriteList {
 /// `pcg` must point to at least `0x8000` valid bytes for the duration of the call.
 #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
 unsafe fn raster_sprites_list_volatile(list: &SpriteList, pcg: *const u8, y: u32, x0: u32, out: &mut [u8]) -> bool {
+    unsafe { raster_sprites_impl::<false>(list, pcg, y, x0, out, &mut []) != 0 }
+}
+
+/// Dots handled at once by [`raster_sprites_bg_volatile`] (stack buffers).
+const SP_CHUNK: usize = 512;
+
+/// Sprites and BG planes of one line, like [`raster_sprites_bg`]. `out` must
+/// be all zero. Returns `true` if anything was drawn.
+///
+/// # Safety
+/// `pcg` must point to at least `0x8000` valid bytes for the duration of the call.
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
+unsafe fn raster_sprites_bg_volatile(list: &SpriteList, pcg: *const u8, y: u32, mut x0: u32, out: &mut [u8]) -> bool {
+    let mut any = false;
+    for out in out.chunks_mut(SP_CHUNK) {
+        let mut dots = [0u8; SP_CHUNK];
+        let mut pri = [0u8; SP_CHUNK];
+        let n = out.len();
+        // Which priorities occur on this line (bits 1..=3).
+        let seen = if list.count == 0 {
+            0
+        } else {
+            unsafe { raster_sprites_impl::<true>(list, pcg, y, x0, &mut dots[..n], &mut pri[..n]) }
+        };
+        any |= seen != 0;
+        // Back to front. A sprite dot of a lower number has already replaced
+        // the ones behind it, whatever their priorities.
+        for level in 1..=3u8 {
+            if seen & (1 << level) != 0 {
+                for ((d, &s), &p) in out.iter_mut().zip(&dots[..n]).zip(&pri[..n]) {
+                    if p == level {
+                        *d = s;
+                    }
+                }
+            }
+            if level < 3 {
+                if let Some(plane) = &list.bg[2 - level as usize] {
+                    any |= unsafe { raster_bg_volatile(plane, pcg, y, x0, out) };
+                }
+            }
+        }
+        x0 += n as u32;
+    }
+    any
+}
+
+/// Draw the opaque dots of a BG plane over `out`. Returns `true` if there
+/// were any.
+///
+/// # Safety
+/// `pcg` must point to at least `0x8000` valid bytes for the duration of the call.
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
+unsafe fn raster_bg_volatile(plane: &BgPlane, pcg: *const u8, y: u32, x0: u32, out: &mut [u8]) -> bool {
+    let shift = plane.shift;
+    let size = 1u32 << shift;
+    let mask = 64 * size - 1;
+    let by = (y + plane.sy) & mask;
+    let names = plane.names + (by >> shift) as usize * 128;
+    let line = by & (size - 1);
+    let read = |o: usize| unsafe { pcg.add(o & 0x7FFF).read_volatile() };
+    let mut bx = (x0 + plane.sx) & mask;
+    let mut any = false;
+    let mut rest = out;
+    while !rest.is_empty() {
+        // One 8-dot cell (half a pattern when they are 16 dots wide).
+        let skip = (bx & 7) as usize;
+        let run = (8 - skip).min(rest.len());
+        let (dst, tail) = core::mem::take(&mut rest).split_at_mut(run);
+        rest = tail;
+        let at = names + (bx >> shift) as usize * 2;
+        let (attr, pat) = (read(at), read(at + 1) as usize);
+        let hflip = attr & 0x40 != 0;
+        let py = if attr & 0x80 != 0 { size - 1 - line } else { line };
+        let mut cell = (pat << (shift * 2 - 1)) + py as usize * 4;
+        if shift == 4 && ((bx & 8 != 0) != hflip) {
+            cell += 64;
+        }
+        bx = (bx + run as u32) & mask;
+        // Eight dots, the leftmost in the top bits.
+        let mut w = 0u32;
+        for i in 0..4 {
+            w = (w << 8) | read(cell + i) as u32;
+        }
+        if w == 0 {
+            continue;
+        }
+        let pal_hi = (attr & 0xF) << 4;
+        if hflip {
+            w >>= skip * 4;
+            for d in dst {
+                let c = (w & 0xF) as u8;
+                if c != 0 {
+                    *d = pal_hi | c;
+                    any = true;
+                }
+                w >>= 4;
+            }
+        } else {
+            w <<= skip * 4;
+            for d in dst {
+                let c = (w >> 28) as u8;
+                if c != 0 {
+                    *d = pal_hi | c;
+                    any = true;
+                }
+                w <<= 4;
+            }
+        }
+    }
+    any
+}
+
+/// Body of the two sprite rasterizers. With `BG`, `pri` (as long as `out`)
+/// gets the priority of the sprite at each dot. Returns the priorities seen
+/// as bits 1..=3 (just bit 0 without `BG`).
+///
+/// # Safety
+/// `pcg` must point to at least `0x8000` valid bytes for the duration of the call.
+#[inline(always)]
+unsafe fn raster_sprites_impl<const BG: bool>(
+    list: &SpriteList,
+    pcg: *const u8,
+    y: u32,
+    x0: u32,
+    out: &mut [u8],
+    pri: &mut [u8],
+) -> u32 {
     let x0_i = x0 as i32;
     let x1_i = x0_i + out.len() as i32;
     let y_i = y as i32;
@@ -535,7 +748,7 @@ unsafe fn raster_sprites_list_volatile(list: &SpriteList, pcg: *const u8, y: u32
     let strip = if use_strip { (y >> 4) as usize } else { 0 };
     let iter_len = if use_strip { list.strip_counts[strip] as usize } else { list.count };
     let mut line_sprites = 0u32;
-    let mut any_sprite = false;
+    let mut seen = 0u32;
     for pos in 0..iter_len {
         let sp = if use_strip {
             &list.items[list.strip_idx[strip][pos] as usize]
@@ -581,6 +794,8 @@ unsafe fn raster_sprites_list_volatile(list: &SpriteList, pcg: *const u8, y: u32
             }
         }
         let pal_hi = sp.pal_hi;
+        let prio = sp.flags >> 2;
+        let bit = if BG { 1u32 << prio } else { 1 };
         if sx >= x0_i && sx + 16 <= x1_i {
             // Unclipped sprite fast path: process 2 pixels per byte with one hflip branch.
             let dst_off = (sx - x0_i) as usize;
@@ -594,12 +809,18 @@ unsafe fn raster_sprites_list_volatile(list: &SpriteList, pcg: *const u8, y: u32
                     let c0 = b >> 4;
                     if c0 != 0 && dst[2 * k] == 0 {
                         dst[2 * k] = pal_hi | c0;
-                        any_sprite = true;
+                        if BG {
+                            pri[dst_off + 2 * k] = prio;
+                        }
+                        seen |= bit;
                     }
                     let c1 = b & 0x0F;
                     if c1 != 0 && dst[2 * k + 1] == 0 {
                         dst[2 * k + 1] = pal_hi | c1;
-                        any_sprite = true;
+                        if BG {
+                            pri[dst_off + 2 * k + 1] = prio;
+                        }
+                        seen |= bit;
                     }
                 }
             } else {
@@ -611,12 +832,18 @@ unsafe fn raster_sprites_list_volatile(list: &SpriteList, pcg: *const u8, y: u32
                     let c0 = b & 0x0F;
                     if c0 != 0 && dst[2 * k] == 0 {
                         dst[2 * k] = pal_hi | c0;
-                        any_sprite = true;
+                        if BG {
+                            pri[dst_off + 2 * k] = prio;
+                        }
+                        seen |= bit;
                     }
                     let c1 = b >> 4;
                     if c1 != 0 && dst[2 * k + 1] == 0 {
                         dst[2 * k + 1] = pal_hi | c1;
-                        any_sprite = true;
+                        if BG {
+                            pri[dst_off + 2 * k + 1] = prio;
+                        }
+                        seen |= bit;
                     }
                 }
             }
@@ -633,12 +860,15 @@ unsafe fn raster_sprites_list_volatile(list: &SpriteList, pcg: *const u8, y: u32
                 let c = if (px & 1) == 0 { b >> 4 } else { b & 0x0F };
                 if c != 0 {
                     out[dst_idx] = pal_hi | c;
-                    any_sprite = true;
+                    if BG {
+                        pri[dst_idx] = prio;
+                    }
+                    seen |= bit;
                 }
             }
         }
     }
-    any_sprite
+    seen
 }
 
 /// Render `out.len()` dots of line `y`, starting at dot `x0`, using a
@@ -664,7 +894,8 @@ pub unsafe fn render_span_volatile_fast(
     out: &mut [u16],
 ) {
     let r2 = vs.vc_r2;
-    let sp_on = (r2 & 0x40 != 0) && (vs.sprite_ctrl[4] & 0x0200 != 0);
+    let sp_on = (r2 & 0x40 != 0) && sprites.display;
+    let bg_on = sprites.bg[0].is_some() || sprites.bg[1].is_some();
     let gr_on = r2 & 0x1F;
     let layers = layer_order(vs.vc_r1);
 
@@ -788,7 +1019,7 @@ pub unsafe fn render_span_volatile_fast(
 
     let mut sp_raw = [core::mem::MaybeUninit::<u8>::uninit(); 1024];
     let sp_len = out.len().min(sp_raw.len());
-    let sp_buf: &mut [u8] = if sp_on && sprites.count > 0 {
+    let sp_buf: &mut [u8] = if sp_on && (sprites.count > 0 || bg_on) {
         unsafe {
             let ptr = sp_raw.as_mut_ptr() as *mut u8;
             core::ptr::write_bytes(ptr, 0, sp_len);
@@ -797,18 +1028,39 @@ pub unsafe fn render_span_volatile_fast(
     } else {
         &mut []
     };
-    let any_sprite = if !sp_buf.is_empty() {
-        unsafe { raster_sprites_list_volatile(sprites, pcg, y, x0, sp_buf) }
-    } else {
+    let any_sprite = if sp_buf.is_empty() {
         false
+    } else if bg_on {
+        unsafe { raster_sprites_bg_volatile(sprites, pcg, y, x0, sp_buf) }
+    } else {
+        unsafe { raster_sprites_list_volatile(sprites, pcg, y, x0, sp_buf) }
     };
 
     if gr_on == 0 {
-        for (xi, px) in out.iter_mut().enumerate() {
-            let text_c = if any_text && xi < tx_len { tx_buf[xi] } else { 0 };
-            let sp_c = if any_sprite && xi < sp_len { sp_buf[xi] } else { 0 };
-            *px = compose_layers_rgb565(layers, pal565, text_c, sp_c, None);
+        // Both layers index the same half of the palette, and 0 is the
+        // backdrop, so the front one simply wins where it is not 0.
+        let pal: &[u16] = &pal565[256..];
+        let text_first = layers.iter().find(|&&l| l != 2) == Some(&0);
+        let (front, back): (&[u8], &[u8]) = match (any_text, any_sprite) {
+            (true, true) if text_first => (tx_buf, sp_buf),
+            (true, true) => (sp_buf, tx_buf),
+            (true, false) => (tx_buf, &[]),
+            (false, true) => (sp_buf, &[]),
+            (false, false) => (&[], &[]),
+        };
+        // Lines are at most 1024 dots, the size of the two buffers.
+        let n = front.len().min(out.len());
+        let (head, tail) = out.split_at_mut(n);
+        if back.is_empty() {
+            for (px, &c) in head.iter_mut().zip(front) {
+                *px = pal[c as usize];
+            }
+        } else {
+            for ((px, &f), &b) in head.iter_mut().zip(front).zip(back) {
+                *px = pal[if f != 0 { f } else { b } as usize];
+            }
         }
+        tail.fill(pal[0]);
         return;
     }
 
@@ -1241,7 +1493,7 @@ pub unsafe fn render_span_volatile_pal565(
     x0: u32,
     out: &mut [u16],
 ) {
-    let sprites = SpriteList::from_regs(vs.sprite_regs_for_line(y));
+    let sprites = SpriteList::from_state(vs, vs.band_for_line(y));
     unsafe { render_span_volatile_fast(vs, pal565, &sprites, tvram, gvram, pcg, y, x0, out) }
 }
 

@@ -104,9 +104,23 @@ pub struct Ppi {
     pub joy: [u8; 2],
 }
 
+/// Joystick bits as passed to [`Ppi::set_joy`] (1 = pressed).
+pub const JOY_UP: u8 = 0x01;
+pub const JOY_DOWN: u8 = 0x02;
+pub const JOY_LEFT: u8 = 0x04;
+pub const JOY_RIGHT: u8 = 0x08;
+pub const JOY_A: u8 = 0x20;
+pub const JOY_B: u8 = 0x40;
+const JOY_MASK: u8 = JOY_UP | JOY_DOWN | JOY_LEFT | JOY_RIGHT | JOY_A | JOY_B;
+
 impl Ppi {
     pub fn new() -> Self {
         Ppi { port_c: 0x0B, ctrl: 0x92, joy: [0xFF, 0xFF] }
+    }
+    /// Set the state of joystick `port` (0 or 1); `pressed` uses the
+    /// `JOY_*` bits. The port reads active low, unused bits as 1.
+    pub fn set_joy(&mut self, port: usize, pressed: u8) {
+        self.joy[port & 1] = !(pressed & JOY_MASK);
     }
     pub fn read(&self, reg: u32) -> u8 {
         match reg {
@@ -275,8 +289,8 @@ impl Ioc {
     }
 }
 
-/// CYNTHIA sprite/BG controller ($EB0000..$EBFFFF). Stage 1 keeps the
-/// registers and pattern memory; drawing comes in stage 4.
+/// CYNTHIA sprite/BG controller ($EB0000..$EBFFFF): registers and pattern
+/// memory. `render` does the drawing.
 pub struct Sprite {
     /// $EB0000-$EB07FF: 128 sprites x 4 words (mirrored).
     pub regs: Vec<u16>,
@@ -300,6 +314,19 @@ impl Sprite {
                 ((self.pcg[a] as u16) << 8) | self.pcg[a + 1] as u16
             }
             _ => 0,
+        }
+    }
+    /// Two registers at once ($EB0000-$EB07FF); `false` if the pair wraps.
+    #[inline(always)]
+    pub fn write_reg_pair(&mut self, off: u32, hi: u16, lo: u16) -> bool {
+        let i = ((off & 0x3FF) >> 1) as usize;
+        match self.regs.get_mut(i..i + 2) {
+            Some(r) if i < 0x1FF => {
+                r[0] = hi;
+                r[1] = lo;
+                true
+            }
+            _ => false,
         }
     }
     #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]

@@ -5,14 +5,17 @@
 //! Wiring (fixed): SCK=GPIO41, MOSI=GPIO42, DC=GPIO2, RESET=GPIO1, CS=GPIO3,
 //! LED to 3V3 (always on). MISO is not connected.
 
-use esp_hal::delay::Delay;
 use esp_hal::dma::DmaTxBuf;
 use esp_hal::gpio::Output;
 use esp_hal::spi::master::SpiDma;
+use esp_hal::time::{Duration, Instant};
 use esp_hal::Blocking;
 use x68k_core::bus::X68kBus;
 use x68k_core::render::{self, VideoState};
 use x68k_frontend::scale::{panel_row, panel_row_with, View};
+use x68k_frontend::tone::vivid;
+
+use crate::messages::Message;
 
 pub const W: usize = 320;
 pub const H: usize = 240;
@@ -40,7 +43,12 @@ pub struct Lcd<'d> {
     tx_b: Option<DmaTxBuf>,
     last_win_w: u16,
     pub rotate180: bool,
+    /// Colour setting, see `set_tone`.
+    pub tone: u8,
 }
+
+/// Number of colour settings.
+pub const TONES: u8 = 3;
 
 impl<'d> Lcd<'d> {
     pub fn new(
@@ -58,6 +66,7 @@ impl<'d> Lcd<'d> {
             tx_b: Some(tx_b),
             last_win_w: W as u16,
             rotate180: false,
+            tone: 0,
         }
     }
 
@@ -133,15 +142,27 @@ impl<'d> Lcd<'d> {
     }
 
     pub fn init(&mut self) {
-        let delay = Delay::new();
+        self.init_with_hook(&mut ());
+    }
+
+    /// Takes about half a second, during which `hook` is called all the time.
+    #[cold]
+    #[inline(never)]
+    fn init_with_hook<T: TickHook>(&mut self, hook: &mut T) {
+        let mut pause = |ms: u64| {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(ms) {
+                hook.on_tick();
+            }
+        };
         self.rst.set_high();
-        delay.delay_millis(5);
+        pause(5);
         self.rst.set_low();
-        delay.delay_millis(20);
+        pause(20);
         self.rst.set_high();
-        delay.delay_millis(150);
+        pause(150);
         self.cmd(0x01, &[]); // software reset
-        delay.delay_millis(150);
+        pause(150);
         self.cmd(0xCB, &[0x39, 0x2C, 0x00, 0x34, 0x02]);
         self.cmd(0xCF, &[0x00, 0xC1, 0x30]);
         self.cmd(0xE8, &[0x85, 0x00, 0x78]);
@@ -157,9 +178,28 @@ impl<'d> Lcd<'d> {
         self.cmd(0xB1, &[0x00, 0x1F]); // ~61 Hz frame rate (matches X68000 closely)
         self.cmd(0xB6, &[0x08, 0x82, 0x27]);
         self.cmd(0x11, &[]); // sleep out
-        delay.delay_millis(120);
+        pause(120);
         self.cmd(0x29, &[]); // display on
-        delay.delay_millis(20);
+        pause(20);
+        self.tone = 0;
+    }
+
+    /// Colour setting: 0 = the panel's own gamma curve, 1 = the curve used by
+    /// most ILI9341 drivers, 2 = the same with stronger colours.
+    #[cold]
+    #[inline(never)]
+    pub fn set_tone<T: TickHook>(&mut self, tone: u8, hook: &mut T) {
+        if tone == 0 && self.tone != 0 {
+            // Back to the panel's own curve: only a reset does that.
+            self.init_with_hook(hook);
+            self.last_win_w = 0;
+        } else if tone != 0 && self.tone == 0 {
+            self.cmd(0xF2, &[0x00]); // no 3-gamma
+            self.cmd(0x26, &[0x01]);
+            self.cmd(0xE0, &[0x0F, 0x31, 0x2B, 0x0C, 0x0E, 0x08, 0x4E, 0xF1, 0x37, 0x07, 0x10, 0x03, 0x0E, 0x09, 0x00]);
+            self.cmd(0xE1, &[0x00, 0x0E, 0x14, 0x03, 0x11, 0x07, 0x31, 0xC1, 0x48, 0x08, 0x0F, 0x0C, 0x31, 0x36, 0x0F]);
+        }
+        self.tone = tone;
     }
 
     /// Landscape, optionally turned by 180 degrees.
@@ -213,6 +253,27 @@ impl<'d> Lcd<'d> {
         self.write_buf_repeat(row_bytes, h);
     }
 
+    /// Draw a message, every dot `scale` dots wide and high.
+    pub fn text(&mut self, x: usize, y: usize, m: &Message, scale: usize, fg: u16, bg: u16) {
+        let w = m.width as usize;
+        let row_bytes = w * scale * 2;
+        if row_bytes > BAND_BYTES || x + w * scale > W || y + 16 * scale > H {
+            return;
+        }
+        self.window(x as u16, y as u16, (x + w * scale - 1) as u16, (y + 16 * scale - 1) as u16);
+        self.cmd(0x2C, &[]);
+        self.dc.set_high();
+        for row in m.bits.chunks(w / 8) {
+            let buf = self.tx_a.as_mut().unwrap();
+            for (i, px) in buf.as_mut_slice()[..row_bytes].chunks_exact_mut(2).enumerate() {
+                let dot = i / scale;
+                let on = row[dot / 8] >> (7 - dot % 8) & 1 != 0;
+                px.copy_from_slice(&(if on { fg } else { bg }).to_be_bytes());
+            }
+            self.write_buf_repeat(row_bytes, scale);
+        }
+    }
+
     /// Draw the current X68000 screen. `scratch` must hold at least one
     /// source line (1024 dots).
     #[allow(dead_code)]
@@ -259,6 +320,11 @@ impl<'d> Lcd<'d> {
     ) {
         let mut pal565 = [0u16; 512];
         render::palette_to_rgb565(&vs.vc_palette, &mut pal565);
+        if self.tone == 2 {
+            for c in &mut pal565 {
+                *c = vivid(*c);
+            }
+        }
         let mode = (vs.crtc_regs[20] >> 8) & 7;
         let pre_swapped = (mode & 4) != 0 || (mode & 3) < 2;
         if pre_swapped {
@@ -266,7 +332,7 @@ impl<'d> Lcd<'d> {
                 *c = c.swap_bytes();
             }
         }
-        let mut sprites = render::SpriteList::from_regs(vs.sprite_regs_for_band(0));
+        let mut sprites = render::SpriteList::from_state(vs, 0);
         hook.on_tick();
         let sw = vs.screen_w as usize;
         let sh = vs.screen_h as usize;
@@ -391,7 +457,7 @@ impl<'d> Lcd<'d> {
             let sy = (py * sh / H) as u32;
             while sy >= *next_split_y {
                 *sprite_band += 1;
-                sprites.load_regs(vs.sprite_regs_for_band(*sprite_band));
+                sprites.load_state(vs, *sprite_band);
                 *next_split_y = vs.split_y(*sprite_band);
             }
             if sy != *last_sy {
@@ -515,7 +581,7 @@ impl<'d> Lcd<'d> {
             let sy = (py * sh / H) as u32;
             while sy >= *next_split_y {
                 *sprite_band += 1;
-                sprites.load_regs(vs.sprite_regs_for_band(*sprite_band));
+                sprites.load_state(vs, *sprite_band);
                 *next_split_y = vs.split_y(*sprite_band);
             }
             if sy != *last_sy {
@@ -577,7 +643,7 @@ impl<'d> Lcd<'d> {
             panel_row_with(vs.screen_w, vs.screen_h, view, i, H, scratch, &mut row, |sy, x0, line| unsafe {
                 while sy >= next_split_y {
                     sprite_band += 1;
-                    sprites.load_regs(vs.sprite_regs_for_band(sprite_band));
+                    sprites.load_state(vs, sprite_band);
                     next_split_y = vs.split_y(sprite_band);
                 }
                 render::render_span_volatile_fast(vs, pal565, sprites, tvram, gvram, pcg, sy, x0, line)
@@ -607,7 +673,7 @@ impl<'d> Lcd<'d> {
                 panel_row_with(vs.screen_w, vs.screen_h, view, band * BAND + i, H, scratch, &mut row, |sy, x0, line| unsafe {
                     while sy >= next_split_y {
                         sprite_band += 1;
-                        sprites.load_regs(vs.sprite_regs_for_band(sprite_band));
+                        sprites.load_state(vs, sprite_band);
                         next_split_y = vs.split_y(sprite_band);
                     }
                     render::render_span_volatile_fast(vs, pal565, sprites, tvram, gvram, pcg, sy, x0, line)
