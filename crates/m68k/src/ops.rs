@@ -3,7 +3,7 @@
 //! Copyright (c) 2026 haruka_apps. MIT License.
 
 use crate::ea::*;
-use crate::{vector, Bus, Cpu, Size, FLAG_C, FLAG_N, FLAG_V, FLAG_X, FLAG_Z, R, SR_S};
+use crate::{vector, Bus, Cpu, Size, FLAG_C, FLAG_N, FLAG_V, FLAG_X, FLAG_Z, R, SR_S, WORD_CHECK};
 
 /// Bit `nzvc` (`sr & 15`, with C=1, V=2, Z=4, N=8) gives the condition result.
 #[cfg_attr(target_arch = "xtensa", link_section = ".data")]
@@ -39,6 +39,15 @@ enum Alu {
     Eor,
     Add,
     Sub,
+}
+
+/// Bits that are set in a word (the ESP32-S3 has no instruction for it).
+#[inline(always)]
+fn ones(mask: u32) -> u32 {
+    let m = mask - (mask >> 1 & 0x5555);
+    let m = (m & 0x3333) + (m >> 2 & 0x3333);
+    let m = (m + (m >> 4)) & 0x0F0F;
+    (m + (m >> 8)) & 31
 }
 
 /// N and Z of `r`, and V from bit 31 of `v`, for operands shifted to the top.
@@ -268,6 +277,7 @@ impl Cpu {
             0x0 => self.group0(bus, op),
             0x1 => self.op_move::<0, _>(bus, op),
             0x2 => self.op_move::<2, _>(bus, op),
+            0x3 if op & 0x1F8 == 0x0C0 => self.move_word_up(bus, op),
             0x3 => self.op_move::<1, _>(bus, op),
             0x4 => self.group4(bus, op),
             0x5 => self.group5(bus, op),
@@ -287,6 +297,10 @@ impl Cpu {
             }
             0xB => self.group_b(bus, op),
             0xC => self.group_c(bus, op),
+            0xD if op & 0x1F8 == 0x180 => {
+                self.addx_long(op);
+                Ok(())
+            }
             0xD => self.group9d(bus, op, Alu::Add),
             0xE => self.group_e(bus, op),
             0xF => {
@@ -550,6 +564,27 @@ impl Cpu {
     // =================================================================
     // MOVE / MOVEA / MOVEQ
     // =================================================================
+
+    /// MOVE.W Dn,(Am)+: what fills lines dot by dot, and tables.
+    #[inline(never)]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
+    fn move_word_up<B: Bus>(&mut self, bus: &mut B, op: u32) -> R<()> {
+        let v = self.d[(op & 7) as usize];
+        let r = ((op >> 9) & 7) as usize;
+        let addr = self.a[r];
+        if addr & WORD_CHECK != 0 || !bus.try_write_word_fast(addr, v as u16) {
+            let place = if addr & WORD_CHECK == 0 { bus.low_bytes(addr, 1) } else { None };
+            match place {
+                Some(low) => low[0] = v as u8,
+                None => return self.op_move::<1, _>(bus, op),
+            }
+        }
+        self.a[r] = addr.wrapping_add(2);
+        self.logic_flags(v & 0xFFFF, Size::Word);
+        self.tick(4);
+        self.add_cycles(8);
+        Ok(())
+    }
 
     #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
     fn op_move<const SZ: u8, B: Bus>(&mut self, bus: &mut B, op: u32) -> R<()> {
@@ -1151,6 +1186,31 @@ impl Cpu {
             if mode == 4 {
                 let mut addr = self.a[r];
                 let orig = addr;
+                if size.is_long() && addr >> 21 == 0xC00000 >> 21 && mask != 0 {
+                    // Graphic VRAM, filled by programs in this way.
+                    let count = ones(mask);
+                    let low = addr.wrapping_sub(4 * count);
+                    let dots = if low & WORD_CHECK == 0 { bus.low_bytes(low, 2 * count) } else { None };
+                    if let Some(dots) = dots {
+                        // From A7 (bit 0) down to D0 (bit 15).
+                        let mut to = dots.rchunks_exact_mut(2);
+                        let mut store = |v: u32| {
+                            if mask & 1 != 0 {
+                                if let Some(two) = to.next() {
+                                    two[0] = (v >> 16) as u8;
+                                    two[1] = v as u8;
+                                }
+                            }
+                            mask >>= 1;
+                        };
+                        self.a.iter().rev().for_each(|&v| store(v));
+                        self.d.iter().rev().for_each(|&v| store(v));
+                        self.a[r] = low;
+                        self.tick(8 * count);
+                        self.add_cycles(8 + 8 * count);
+                        return Ok(());
+                    }
+                }
                 while mask != 0 {
                     let rn = 15 - mask.trailing_zeros() as usize;
                     mask &= mask - 1;
@@ -1612,6 +1672,24 @@ impl Cpu {
     // =================================================================
     // Group 9 / D: SUB/SUBA/SUBX, ADD/ADDA/ADDX
     // =================================================================
+
+    /// ADDX.L Dy,Dx on its own: programs that step along lines do little else.
+    #[inline(never)]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
+    fn addx_long(&mut self, op: u32) {
+        let src = self.d[(op & 7) as usize];
+        let rx = ((op >> 9) & 7) as usize;
+        let dst = self.d[rx];
+        let sr = self.sr as u32;
+        let res = dst.wrapping_add(src).wrapping_add((sr >> 4) & 1);
+        self.d[rx] = res;
+        let carry = ((src & dst) | (!res & (src | dst))) >> 31;
+        let v = ((src ^ res) & (dst ^ res)) >> 30 & FLAG_V as u32;
+        // Z stays as it is or goes away.
+        let keep = if res == 0 { 0xFF00 | FLAG_Z as u32 } else { 0xFF00 };
+        self.sr = (sr & keep | carry * (FLAG_C | FLAG_X) as u32 | v | (res >> 28) & FLAG_N as u32) as u16;
+        self.add_cycles(8);
+    }
 
     #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
     fn group9d<B: Bus>(&mut self, bus: &mut B, op: u32, kind: Alu) -> R<()> {

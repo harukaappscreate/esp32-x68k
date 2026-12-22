@@ -129,6 +129,13 @@ pub trait Bus {
     fn try_write_long_io(&mut self, _addr: u32, _val: u32) -> bool {
         false
     }
+    /// Memory at `addr` (even, 24 bits) that keeps only the low byte of every
+    /// word, and does nothing else when it is written to: these bytes of
+    /// `words` words (1 to 32), all of which are going to be written.
+    #[inline(always)]
+    fn low_bytes(&mut self, _addr: u32, _words: u32) -> Option<&mut [u8]> {
+        None
+    }
 }
 
 /// A word address with none of these bits set is even and has no garbage in

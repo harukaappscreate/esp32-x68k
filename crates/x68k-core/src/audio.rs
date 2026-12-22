@@ -2,7 +2,7 @@
 //!
 //! Copyright (c) 2026 haruka_apps. MIT License.
 
-use crate::opm::OpmSynth;
+use crate::opm::{OpmSynth, BLOCK};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
@@ -34,6 +34,20 @@ impl AudioMixer {
         }
     }
 
+    /// Mix `out.len() / 2` samples, at most `BLOCK`: the sound chip's, and what
+    /// `next` gives for the ADPCM (left and right).
+    #[inline(always)]
+    fn mix(&mut self, l: &[i32], r: &[i32], out: &mut [i16], mut next: impl FnMut(&mut Self, usize)) {
+        for (i, o) in out.chunks_exact_mut(2).enumerate() {
+            next(self, i);
+            // 1-pole low-pass: y += (x - y) / 4 (gentle anti-imaging filter).
+            self.adpcm_lp_l += (self.adpcm_hold_l - self.adpcm_lp_l) >> 2;
+            self.adpcm_lp_r += (self.adpcm_hold_r - self.adpcm_lp_r) >> 2;
+            o[0] = (l[i & (BLOCK - 1)] + self.adpcm_lp_l).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            o[1] = (r[i & (BLOCK - 1)] + self.adpcm_lp_r).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        }
+    }
+
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
@@ -51,72 +65,30 @@ impl AudioMixer {
         adpcm_events: &mut Vec<(u64, i16, i16)>,
         out: &mut Vec<i16>,
     ) {
-        if now <= self.last_cycle {
-            opm_events.clear();
-            adpcm_events.clear();
-            return;
-        }
-        let delta = now - self.last_cycle;
-        let sr = self.sample_rate as u64;
-        let total = delta.saturating_mul(sr).saturating_add(self.cycle_rem);
-        let n_samples = total / CPU_HZ;
-        let mut opm_idx = 0usize;
-        let mut adpcm_idx = 0usize;
-        let base_cycle = self.last_cycle;
-
-        let cyc_step = CPU_HZ / sr;
-        let cyc_mod = CPU_HZ % sr;
-        let init_num = CPU_HZ - self.cycle_rem;
-        let mut sample_cyc = base_cycle + init_num / sr;
-        let mut cyc_rem = init_num % sr;
-
-        out.reserve(n_samples as usize * 2);
-        for _ in 0..n_samples {
-            while opm_idx < opm_events.len() && opm_events[opm_idx].0 <= sample_cyc {
-                let (_, addr, val) = opm_events[opm_idx];
-                self.opm.write_reg(addr, val);
-                opm_idx += 1;
+        let mut opm: VecDeque<_> = core::mem::take(opm_events).into();
+        let mut adpcm: VecDeque<_> = core::mem::take(adpcm_events).into();
+        if now > self.last_cycle {
+            let mut chunk = [0; BLOCK * 2];
+            loop {
+                let n = self.render_chunk(now, BLOCK, &mut opm, &mut adpcm, &mut chunk);
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&chunk[..n * 2]);
             }
-            while adpcm_idx < adpcm_events.len() && adpcm_events[adpcm_idx].0 <= sample_cyc {
-                let (_, l, r) = adpcm_events[adpcm_idx];
+            for (_, addr, val) in opm.drain(..) {
+                self.opm.write_reg(addr, val);
+            }
+            if let Some((_, l, r)) = adpcm.drain(..).next_back() {
                 self.adpcm_hold_l = l as i32;
                 self.adpcm_hold_r = r as i32;
-                adpcm_idx += 1;
-            }
-            let (fm_l, fm_r) = self.opm.next_sample();
-            // 1-pole low-pass: y += (x - y) / 4 (gentle anti-imaging filter).
-            self.adpcm_lp_l += (self.adpcm_hold_l - self.adpcm_lp_l) >> 2;
-            self.adpcm_lp_r += (self.adpcm_hold_r - self.adpcm_lp_r) >> 2;
-            let mix_l = (fm_l + self.adpcm_lp_l).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-            let mix_r = (fm_r + self.adpcm_lp_r).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-            out.push(mix_l);
-            out.push(mix_r);
-
-            sample_cyc += cyc_step;
-            cyc_rem += cyc_mod;
-            if cyc_rem >= sr {
-                cyc_rem -= sr;
-                sample_cyc += 1;
             }
         }
-
-        // Flush any remaining events that landed right at `now`.
-        while opm_idx < opm_events.len() {
-            let (_, addr, val) = opm_events[opm_idx];
-            self.opm.write_reg(addr, val);
-            opm_idx += 1;
-        }
-        while adpcm_idx < adpcm_events.len() {
-            let (_, l, r) = adpcm_events[adpcm_idx];
-            self.adpcm_hold_l = l as i32;
-            self.adpcm_hold_r = r as i32;
-            adpcm_idx += 1;
-        }
+        // Give the memory back for the next events.
+        *opm_events = opm.into();
+        *adpcm_events = adpcm.into();
         opm_events.clear();
         adpcm_events.clear();
-
-        self.cycle_rem = total % CPU_HZ;
-        self.last_cycle = now;
     }
 
     /// Current emulated cycle position of the mixer.
@@ -124,8 +96,8 @@ impl AudioMixer {
         self.last_cycle
     }
 
-    /// Render at most `max_frames` stereo `i16` sample frames up to `target_cycle`
-    /// into `out[..n * 2]`, returning the number of stereo frames written.
+    /// Render at most `max_frames` (and `BLOCK`) stereo `i16` sample frames up
+    /// to `target_cycle` into `out[..n * 2]`, returning the number of stereo frames written.
     #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
     pub fn render_chunk(
         &mut self,
@@ -165,7 +137,7 @@ impl AudioMixer {
             return 0;
         }
 
-        let n = avail.min(max_frames).min(out.len() / 2);
+        let n = avail.min(max_frames).min(out.len() / 2).min(BLOCK);
         if n == 0 {
             return 0;
         }
@@ -174,42 +146,49 @@ impl AudioMixer {
         let cyc_step = CPU_HZ / sr;
         let cyc_mod = CPU_HZ % sr;
         let init_num = CPU_HZ - self.cycle_rem;
-        let mut sample_cyc = base_cycle + init_num / sr;
-        let mut cyc_rem = init_num % sr;
 
-        for i in 0..n {
+        // The sound chip first: as many samples in one go as there are up to
+        // the next change of its registers. Times count from `base_cycle`.
+        let since = |cyc: u64| cyc.saturating_sub(base_cycle).min(u32::MAX as u64) as u32;
+        let (step, rem_step, rate) = (cyc_step as u32, cyc_mod as u32, self.sample_rate);
+        let first = ((init_num / sr) as u32, (init_num % sr) as u32);
+        let after = |(at, rem): (u32, u32)| {
+            let rem = rem + rem_step;
+            if rem >= rate { (at + step + 1, rem - rate) } else { (at + step, rem) }
+        };
+        let (mut l, mut r) = ([0i32; BLOCK], [0i32; BLOCK]);
+        let mut time = first;
+        let mut i = 0;
+        while i < n {
+            let mut next = u32::MAX;
             while let Some(&(cyc, addr, val)) = opm_events.front() {
-                if cyc <= sample_cyc {
-                    self.opm.write_reg(addr, val);
-                    opm_events.pop_front();
-                } else {
+                next = since(cyc);
+                if next > time.0 {
                     break;
                 }
+                self.opm.write_reg(addr, val);
+                opm_events.pop_front();
+                next = u32::MAX;
             }
-            while let Some(&(cyc, l, r)) = adpcm_events.front() {
-                if cyc <= sample_cyc {
-                    self.adpcm_hold_l = l as i32;
-                    self.adpcm_hold_r = r as i32;
-                    adpcm_events.pop_front();
-                } else {
-                    break;
-                }
+            let start = i;
+            while i < n && (next > time.0 || next == u32::MAX) {
+                i += 1;
+                time = after(time);
             }
-            let (fm_l, fm_r) = self.opm.next_sample();
-            self.adpcm_lp_l += (self.adpcm_hold_l - self.adpcm_lp_l) >> 2;
-            self.adpcm_lp_r += (self.adpcm_hold_r - self.adpcm_lp_r) >> 2;
-            let mix_l = (fm_l + self.adpcm_lp_l).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-            let mix_r = (fm_r + self.adpcm_lp_r).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-            out[i * 2] = mix_l;
-            out[i * 2 + 1] = mix_r;
-
-            sample_cyc += cyc_step;
-            cyc_rem += cyc_mod;
-            if cyc_rem >= sr {
-                cyc_rem -= sr;
-                sample_cyc += 1;
-            }
+            self.opm.run(&mut l[start..i], &mut r[start..i]);
         }
+        let mut time = first;
+        self.mix(&l, &r, &mut out[..n * 2], |s, _| {
+            while let Some(&(cyc, l, r)) = adpcm_events.front() {
+                if since(cyc) > time.0 {
+                    break;
+                }
+                s.adpcm_hold_l = l as i32;
+                s.adpcm_hold_r = r as i32;
+                adpcm_events.pop_front();
+            }
+            time = after(time);
+        });
 
         if n == avail {
             while let Some(&(cyc, addr, val)) = opm_events.front() {
@@ -278,16 +257,13 @@ impl AudioMixer {
     /// toward zero to avoid DC clicks when emulation briefly lags behind real time.
     #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
     pub fn render_free_run(&mut self, frames: usize, out: &mut [i16]) -> usize {
-        let n = frames.min(out.len() / 2);
-        for i in 0..n {
-            let (fm_l, fm_r) = self.opm.next_sample();
-            self.adpcm_hold_l -= self.adpcm_hold_l >> 7;
-            self.adpcm_hold_r -= self.adpcm_hold_r >> 7;
-            self.adpcm_lp_l += (self.adpcm_hold_l - self.adpcm_lp_l) >> 2;
-            self.adpcm_lp_r += (self.adpcm_hold_r - self.adpcm_lp_r) >> 2;
-            out[i * 2] = (fm_l + self.adpcm_lp_l).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-            out[i * 2 + 1] = (fm_r + self.adpcm_lp_r).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-        }
+        let n = frames.min(out.len() / 2).min(BLOCK);
+        let (mut l, mut r) = ([0i32; BLOCK], [0i32; BLOCK]);
+        self.opm.run(&mut l[..n], &mut r[..n]);
+        self.mix(&l, &r, &mut out[..n * 2], |s, _| {
+            s.adpcm_hold_l -= s.adpcm_hold_l >> 7;
+            s.adpcm_hold_r -= s.adpcm_hold_r >> 7;
+        });
         n
     }
 }

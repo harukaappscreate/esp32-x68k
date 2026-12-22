@@ -26,6 +26,20 @@ pub fn screen_size(bus: &X68kBus) -> (u32, u32) {
     (bus.crtc.display_width(), bus.crtc.display_height())
 }
 
+/// Which memories can be seen at all: the first and the second half of GVRAM
+/// (as `crate::bus` stores it), TVRAM. Programs that draw into a page while
+/// they show another one switch these from picture to picture.
+pub fn memories_shown(crtc_r20: u16, vc_r2: u16) -> [bool; 3] {
+    let mode = (crtc_r20 >> 8) & 7;
+    let on = |pages: u16| vc_r2 & pages != 0;
+    let (low, high) = match mode {
+        4..=7 => (on(0x10), on(0x10)),
+        0 | 1 => (on(0x3), on(0xC)),
+        _ => (on(0xF), on(0xF)),
+    };
+    [low, high, on(0x20)]
+}
+
 /// Render line `y` (0-based within the visible screen) into `out`
 /// (RGB565, `out.len()` dots).
 pub fn render_line(bus: &X68kBus, y: u32, out: &mut [u16]) {
@@ -419,7 +433,14 @@ pub struct VideoState {
 
 impl VideoState {
     pub fn from_bus(bus: &X68kBus) -> Self {
-        let mut s = Self {
+        let mut s = Self::blank();
+        s.update_from_bus(bus);
+        s
+    }
+
+    /// All registers 0.
+    pub fn blank() -> Self {
+        Self {
             crtc_regs: [0; 24],
             vc_palette: [0; 512],
             vc_r1: 0,
@@ -431,9 +452,7 @@ impl VideoState {
             tvram_nonempty: [0; 32],
             screen_w: 768,
             screen_h: 512,
-        };
-        s.update_from_bus(bus);
-        s
+        }
     }
 
     pub fn update_from_bus(&mut self, bus: &X68kBus) {
@@ -674,6 +693,7 @@ unsafe fn raster_bg_volatile(plane: &BgPlane, pcg: *const u8, y: u32, x0: u32, o
     let names = plane.names + (by >> shift) as usize * 128;
     let line = by & (size - 1);
     let read = |o: usize| unsafe { pcg.add(o & 0x7FFF).read_volatile() };
+    let aligned = (pcg as usize) & 3 == 0;
     let mut bx = (x0 + plane.sx) & mask;
     let mut any = false;
     let mut rest = out;
@@ -693,13 +713,15 @@ unsafe fn raster_bg_volatile(plane: &BgPlane, pcg: *const u8, y: u32, x0: u32, o
         }
         bx = (bx + run as u32) & mask;
         // Eight dots, the leftmost in the top bits.
-        let mut w = 0u32;
-        for i in 0..4 {
-            w = (w << 8) | read(cell + i) as u32;
-        }
+        let mut w = if aligned {
+            unsafe { (pcg.add(cell & 0x7FFC) as *const u32).read_volatile() }
+        } else {
+            u32::from_ne_bytes([read(cell), read(cell + 1), read(cell + 2), read(cell + 3)])
+        };
         if w == 0 {
             continue;
         }
+        w = u32::from_be(w);
         let pal_hi = (attr & 0xF) << 4;
         if hflip {
             w >>= skip * 4;
@@ -941,84 +963,14 @@ pub unsafe fn render_span_volatile_fast(
         return;
     }
 
-    // Avoid zeroing 2 KB of stack per scanline: only initialize the active
-    // slice width when text/sprites are enabled on this line.
-    let mut tx_raw = [core::mem::MaybeUninit::<u8>::uninit(); 1024];
-    let tx_len = out.len().min(tx_raw.len());
-    let tx_buf: &mut [u8] = if text_on {
-        unsafe {
-            let ptr = tx_raw.as_mut_ptr() as *mut u8;
-            core::ptr::write_bytes(ptr, 0, tx_len);
-            core::slice::from_raw_parts_mut(ptr, tx_len)
-        }
-    } else {
-        &mut []
-    };
-    let mut any_text = false;
-    if text_on {
-        let mut i = 0;
-        while i < tx_len {
-            let tx = (x0 + i as u32 + tsx) & 1023;
-            let byte = (trow + (tx >> 3) as usize) & 0x1FFFF;
-            if (tx & 31) == 0 && (tx_len - i) >= 32 && (byte & 3) == 0 && ((tvram as usize) & 3) == 0 {
-                let w0 = unsafe { (tvram.add(byte) as *const u32).read_volatile() };
-                let w1 = unsafe { (tvram.add(0x20000 + byte) as *const u32).read_volatile() };
-                let w2 = unsafe { (tvram.add(0x40000 + byte) as *const u32).read_volatile() };
-                let w3 = unsafe { (tvram.add(0x60000 + byte) as *const u32).read_volatile() };
-                if (w0 | w1 | w2 | w3) != 0 {
-                    let a0 = w0.to_ne_bytes();
-                    let a1 = w1.to_ne_bytes();
-                    let a2 = w2.to_ne_bytes();
-                    let a3 = w3.to_ne_bytes();
-                    for bi in 0..4 {
-                        let b0 = a0[bi];
-                        let b1 = a1[bi];
-                        let b2 = a2[bi];
-                        let b3 = a3[bi];
-                        if (b0 | b1 | b2 | b3) != 0 {
-                            let base = i + bi * 8;
-                            for k in 0..8 {
-                                let bit = 7 - k;
-                                let c = ((b0 >> bit) & 1)
-                                    | (((b1 >> bit) & 1) << 1)
-                                    | (((b2 >> bit) & 1) << 2)
-                                    | (((b3 >> bit) & 1) << 3);
-                                if c != 0 {
-                                    tx_buf[base + k] = c;
-                                    any_text = true;
-                                }
-                            }
-                        }
-                    }
-                }
-                i += 32;
-                continue;
-            }
-            let b0 = unsafe { tvram.add(byte).read_volatile() };
-            let b1 = unsafe { tvram.add(0x20000 + byte).read_volatile() };
-            let b2 = unsafe { tvram.add(0x40000 + byte).read_volatile() };
-            let b3 = unsafe { tvram.add(0x60000 + byte).read_volatile() };
-            let start_bit = (tx & 7) as usize;
-            let run = (8 - start_bit).min(tx_len - i);
-            if (b0 | b1 | b2 | b3) != 0 {
-                for k in 0..run {
-                    let bit = 7 - (start_bit + k);
-                    let c = ((b0 >> bit) & 1)
-                        | (((b1 >> bit) & 1) << 1)
-                        | (((b2 >> bit) & 1) << 2)
-                        | (((b3 >> bit) & 1) << 3);
-                    if c != 0 {
-                        tx_buf[i + k] = c;
-                        any_text = true;
-                    }
-                }
-            }
-            i += run;
-        }
-    }
+    let tx_len = out.len().min(1024);
+    let mut tx_raw = [core::mem::MaybeUninit::<u32>::uninit(); TEXT_WORDS];
+    let (tx_buf, any_text): (&[u8], bool) =
+        if text_on { unsafe { text_dots(tvram, trow, (x0 + tsx) & 1023, tx_len, &mut tx_raw) } } else { (&[], false) };
 
-    let mut sp_raw = [core::mem::MaybeUninit::<u8>::uninit(); 1024];
-    let sp_len = out.len().min(sp_raw.len());
+    // Only the part of the buffer that is needed gets cleared.
+    let mut sp_raw = [core::mem::MaybeUninit::<u32>::uninit(); 256];
+    let sp_len = out.len().min(1024);
     let sp_buf: &mut [u8] = if sp_on && (sprites.count > 0 || bg_on) {
         unsafe {
             let ptr = sp_raw.as_mut_ptr() as *mut u8;
@@ -1181,6 +1133,11 @@ pub unsafe fn render_span_volatile_fast(
                         *px = compose_layers_rgb565(layers, pal565, text_c, sp_c, gr);
                     }
                 }
+            } else if n_pages == 1 && layers == [1, 2, 0] {
+                let (sx, base) = pages[0];
+                let sprites = if any_sprite { &*sp_buf } else { &[] };
+                let text = if any_text { tx_buf } else { &[] };
+                unsafe { render_gv256_1page_between(gvram.add(base), sx, pal565, sprites, text, x0, out) };
             } else if n_pages == 1 && !any_text && !any_sprite {
                 let (sx, base) = pages[0];
                 for (xi, px) in out.iter_mut().enumerate() {
@@ -1260,6 +1217,135 @@ pub unsafe fn render_span_volatile_fast(
                 *px = compose_layers_rgb565(layers, pal565, text_c, sp_c, gr);
             }
         }
+    }
+}
+
+/// Words that [`text_dots`] needs for a line of 1024 dots.
+const TEXT_WORDS: usize = (1024 + 64) / 4;
+
+/// Four dots of one text plane: a byte each, the leftmost (bit 3) first.
+static FOUR_DOTS: [u32; 16] = {
+    let mut t = [0; 16];
+    let mut n = 0;
+    while n < 16 {
+        t[n] = u32::from_ne_bytes([(n >> 3 & 1) as u8, (n >> 2 & 1) as u8, (n >> 1 & 1) as u8, (n & 1) as u8]);
+        n += 1;
+    }
+    t
+};
+
+/// Colour numbers of `len` (up to 1024) dots of the text screen, from dot
+/// `x` on, in the line that starts at `row`. Returns them and whether there is
+/// anything but 0.
+///
+/// # Safety
+/// `tvram` must point to at least `0x80000` valid bytes, `row` must be a
+/// multiple of 128 below `0x20000`.
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
+unsafe fn text_dots(
+    tvram: *const u8,
+    row: usize,
+    x: u32,
+    len: usize,
+    buf: &mut [core::mem::MaybeUninit<u32>; TEXT_WORDS],
+) -> (&[u8], bool) {
+    let aligned = (tvram as usize) & 3 == 0;
+    let read = |o: usize| unsafe {
+        let p = tvram.add(o) as *const u32;
+        u32::from_le(if aligned { p.read_volatile() } else { p.read_unaligned() })
+    };
+    // Groups of 32 dots; the first one may begin before `x`.
+    let lead = (x & 31) as usize;
+    let groups = (lead + len + 31) / 32;
+    let mut at = (x >> 5) as usize * 4;
+    let mut any = 0;
+    for out in buf.chunks_exact_mut(8).take(groups) {
+        let o = row + (at & 127);
+        at += 4;
+        let (mut a, mut b, mut c, mut d) = (read(o), read(o + 0x20000), read(o + 0x40000), read(o + 0x60000));
+        any |= a | b | c | d;
+        if a | b | c | d == 0 {
+            for w in out {
+                w.write(0);
+            }
+            continue;
+        }
+        for w in out.chunks_exact_mut(2) {
+            let dots = |sh: u32| {
+                let four = |v: u32| FOUR_DOTS[(v >> sh & 15) as usize];
+                four(a) | four(b) << 1 | four(c) << 2 | four(d) << 3
+            };
+            w[0].write(dots(4));
+            w[1].write(dots(0));
+            (a, b, c, d) = (a >> 8, b >> 8, c >> 8, d >> 8);
+        }
+    }
+    // SAFETY: `groups` groups have been written.
+    let dots = unsafe { core::slice::from_raw_parts((buf.as_ptr() as *const u8).add(lead), len) };
+    (dots, any != 0)
+}
+
+/// 256 colours, one page (at `gvram`), between the sprites in front and the
+/// text behind. `sprites` and `text` are empty or as long as `out`.
+///
+/// # Safety
+/// `gvram` must point to at least 512 valid bytes.
+#[inline(never)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
+unsafe fn render_gv256_1page_between(
+    gvram: *const u8,
+    sx: u32,
+    pal565: &[u16; 512],
+    sprites: &[u8],
+    text: &[u8],
+    x0: u32,
+    out: &mut [u16],
+) {
+    let aligned = (gvram as usize) & 3 == 0;
+    let len = out.len();
+    let one = |xi: usize, px: &mut u16, v: u8| {
+        let s = sprites.get(xi).copied().unwrap_or(0);
+        *px = if s != 0 {
+            pal565[256 + s as usize]
+        } else if v != 0 {
+            pal565[v as usize]
+        } else {
+            pal565[256 + text.get(xi).copied().unwrap_or(0) as usize]
+        };
+    };
+    let mut xi = 0;
+    while xi < len {
+        let p = ((x0 + xi as u32 + sx) & 511) as usize;
+        if !aligned || p & 3 != 0 || xi + 4 > len {
+            one(xi, &mut out[xi], unsafe { gvram.add(p).read_volatile() });
+            xi += 1;
+            continue;
+        }
+        let g = unsafe { (gvram.add(p) as *const u32).read_volatile() };
+        let v = g.to_ne_bytes();
+        let s = match sprites.get(xi..xi + 4) {
+            Some(s) => u32::from_ne_bytes([s[0], s[1], s[2], s[3]]),
+            None => 0,
+        };
+        let px: &mut [u16; 4] = (&mut out[xi..xi + 4]).try_into().unwrap();
+        if s == 0 && g.wrapping_sub(0x0101_0101) & !g & 0x8080_8080 == 0 {
+            // Neither sprites nor holes.
+            *px = [pal565[v[0] as usize], pal565[v[1] as usize], pal565[v[2] as usize], pal565[v[3] as usize]];
+        } else if s | g == 0 {
+            match text.get(xi..xi + 4) {
+                Some(t) => {
+                    let pal: &[u16] = &pal565[256..];
+                    *px = [pal[t[0] as usize], pal[t[1] as usize], pal[t[2] as usize], pal[t[3] as usize]];
+                }
+                None => px.fill(pal565[256]),
+            }
+        } else {
+            for k in 0..4 {
+                one(xi + k, &mut px[k], v[k]);
+            }
+        }
+        xi += 4;
     }
 }
 

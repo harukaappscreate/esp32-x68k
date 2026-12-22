@@ -770,7 +770,7 @@ dependencies = [
 
 [[package]]
 name = "flashfs"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "fnv"
@@ -987,7 +987,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "m68k"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "memchr"
@@ -1404,7 +1404,7 @@ checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
 
 [[package]]
 name = "usbdrive"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "embassy-usb-driver",
  "flashfs",
@@ -1463,14 +1463,14 @@ dependencies = [
 
 [[package]]
 name = "x68k-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "m68k",
 ]
 
 [[package]]
 name = "x68k-esp32s3"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "critical-section",
  "embassy-usb-driver",
@@ -1489,7 +1489,7 @@ dependencies = [
 
 [[package]]
 name = "x68k-frontend"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "flashfs",
  "x68k-core",

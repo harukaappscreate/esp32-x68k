@@ -14,6 +14,7 @@ Rust で書いた X68000（シャープ、1987年）のエミュレーター。�
 | 3 | 実機 10MHz に近づける | **完了**（JIT なしの純 Rust インタプリタで **12,084 kHz / 実機の 120.8%** を達成。記録: [docs/stage3.md](docs/stage3.md)） |
 | 4 | グラフィック・スプライト・FM 音源・ADPCM、USB オーディオ、デモ再生 | **完了（`ver 0.1.0`）**（『超連射68K』デモを絵と音つきで再生。通常アクション **10,001 kHz / 100%**、ボス戦 **9,099 kHz / 90%**、USB UAC 1.0 32 kHz（測定した約 47 秒間で音切れの増加 0）。記録: [docs/stage4.md](docs/stage4.md)） |
 | 5 | `ver 0.2.0`（ゲームパッド、最重場面の高速化、BG レイヤー、USB メモリ） | **完了（`ver 0.2.0`）**（PS5 のコントローラーで操作。高速化でボス戦も **10,001 kHz / 100%**。BG の表示。基板が USB ドライブになり、ROM とフロッピーを Finder で入れ替えられる。記録: [docs/stage5.md](docs/stage5.md)） |
+| 6 | `ver 0.3.0`（画面の写真と録画、自作の 3D ゲーム） | **完了（`ver 0.3.0`）**（ブラウザーのページから、写真と音つきの動画を保存。自作の 3D シューティング『奥へ、もっと奥へ（DEEPER）』が、実機で **99〜100%** の速さで動く。記録: [docs/stage6.md](docs/stage6.md)） |
 
 段階 1 で確かめたこと:
 
@@ -27,17 +28,19 @@ crates/
   m68k/           68000 コア（no_std、アロケーションなし）
   x68k-core/      X68000 本体（no_std + alloc）。機械依存部分は host.rs のトレイトで分離
   x68k-frontend/  機械に依存しないフロントエンド処理（端末からのキー入力、小さな画面への縮小、ディスクの書き込み保持）
+  x68k-view/      基板から届いた画面を、ブラウザーのページで絵にする（WebAssembly）
   flashfs/        小さな FAT16 リーダーと、フラッシュへの書き込み（no_std）
   usbdrive/       基板を USB ドライブに見せる処理（マスストレージ、まとめ書き。no_std、ver 0.2.0 から）
   x68k-pc/        PC 用フロントエンド（ヘッドレス。PNG と文字で画面を書き出す）
 firmware/
   esp32s3/        ESP32-S3（N16R8）+ ILI9341 用ファームウェア（esp-hal、別ワークスペース）
 web/
-  pad.html        ゲームパッドとキーボードを基板へ送るページ（Chrome / Edge、ver 0.2.0 から）
+  pad.html        ゲームパッドとキーボードを基板へ送り、画面を映して録画するページ（Chrome / Edge）
 tools/
   make_cgrom.py   東雲フォント（BDF）から CGROM の代わりを作る
   make_flashfs.py ROM とディスクイメージを入れた FAT16 イメージ（フラッシュ用）を作る
   make_messages.py 液晶に出す日本語の案内文を、東雲フォントから作る
+  make_view.py    web/pad.html の描画プログラムを作り直す（描画の部分を変えたときだけ使う）
   make_all_image.py ファームウェアと FAT16 イメージを、0x0 に書く 1 つのファイルにまとめる
   fetch_sst.sh    SingleStepTests/m68000 を取得する
 docs/
@@ -46,9 +49,11 @@ docs/
   stage3.md       段階 3 の記録（高速化の計測と改善、12,084 kHz 達成）
   stage4.md       段階 4 の記録（グラフィック・スプライト・音源・USB 複合・デモ再生、ver 0.1.0）
   stage5.md       段階 5 の計画と記録（ver 0.2.0）
+  stage6.md       段階 6 の計画と記録（ver 0.3.0、画面の保存と録画、3D ゲーム）
   easy_guide.md   ブラウザだけで書き込んで試す、かんたん手順
 games/
   penguin-strike/ 自作の X68000 用ミニ縦シュー（デモプレイつき、MIT）。動作確認にも使える
+  deeper/         自作の X68000 用 3D シューティング『奥へ、もっと奥へ』（デモプレイつき、MIT）
   bg-test/        BG（タイル背景）の表示を確かめる自作ディスク（MIT）
 ```
 
@@ -56,7 +61,9 @@ games/
 
 時間の進め方はイベント駆動です。デバイスは「次に状態が変わる時刻」を返し、CPU はそこまで止まらずに走ります。命令ごとにデバイスを進めることはしません（x68k-stackchan の記録で速度の決め手になった点）。
 
-## 自作のテスト用ゲーム
+## 自作のゲーム
+
+[games/deeper](games/deeper/) は、3D シューティング『奥へ、もっと奥へ（DEEPER）』です（MIT）。巨大戦艦、夜の都市、トンネル、液体金属、フラクタルの核を抜けて、もとの場所まで戻ります。ビルド済みのディスク `DEEPER.XDF` を同梱しています（ROM・OS は入っていません）。
 
 [games/penguin-strike](games/penguin-strike/) は、このプロジェクトで作った X68000 用の 1 面だけの縦シューです（MIT）。フロッピーから直接起動し、必要なのは IPL-ROM だけです。デモプレイは毎回同じ動きになるので、エミュレーターの動作確認にも使えます。ビルド済みのディスク `PENGUIN.XDF` を同梱しています（ROM・OS は入っていません）。
 
@@ -96,7 +103,14 @@ Rust（stable）が必要です。
        --frames 5400 --wav out.wav --wav-start 3600
    ```
 
-6. 速度と内訳を測る（電源投入から 900 フレーム後、`A>` で待っている状態の 600 フレーム）。
+6. 動画（mp4、音つき）に書き出す（`ffmpeg` が必要）。
+
+   ```sh
+   cargo run --release -p x68k-pc -- --rom roms/IPLROM.DAT --cgrom roms/CGROM.DAT \
+       --fd0 games/penguin-strike/PENGUIN.XDF --frames 3900 --video penguin.mp4 --video-start 500
+   ```
+
+7. 速度と内訳を測る（電源投入から 900 フレーム後、`A>` で待っている状態の 600 フレーム）。
 
    ```sh
    cargo run --release -p x68k-pc -- --rom roms/IPLROM.DAT --fd0 roms/HUMAN302.XDF --bench

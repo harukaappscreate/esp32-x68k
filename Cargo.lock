@@ -44,15 +44,15 @@ dependencies = [
 
 [[package]]
 name = "flashfs"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "m68k"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "usbdrive"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "embassy-usb-driver",
  "flashfs",
@@ -60,24 +60,32 @@ dependencies = [
 
 [[package]]
 name = "x68k-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "m68k",
 ]
 
 [[package]]
 name = "x68k-frontend"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "flashfs",
+ "m68k",
  "x68k-core",
 ]
 
 [[package]]
 name = "x68k-pc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "m68k",
  "x68k-core",
+ "x68k-frontend",
+]
+
+[[package]]
+name = "x68k-view"
+version = "0.3.0"
+dependencies = [
  "x68k-frontend",
 ]

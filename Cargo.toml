@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/m68k", "crates/x68k-core", "crates/x68k-pc", "crates/flashfs", "crates/usbdrive", "crates/x68k-frontend"]
+members = ["crates/m68k", "crates/x68k-core", "crates/x68k-pc", "crates/flashfs", "crates/usbdrive", "crates/x68k-frontend", "crates/x68k-view"]
 exclude = ["firmware/esp32s3"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 authors = ["haruka_apps"]

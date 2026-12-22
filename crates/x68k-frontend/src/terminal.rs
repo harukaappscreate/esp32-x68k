@@ -13,6 +13,10 @@
 //!   state is sent on every change and repeated about every 100 ms.
 //! - `RS K h h s`: X68000 key `hh` (scan code, hex), `s` = '1' pressed or
 //!   '0' released. Unlike typed characters, a key can be held.
+//! - `RS V c s 0`: the moving picture (`crate::scene`). `c` = '1' send it
+//!   (repeated every second, it stops when that is missing), '2' the same and
+//!   start afresh (the page has lost something), '0' stop. `s` = '1' send the
+//!   sound, too.
 
 use alloc::collections::VecDeque;
 
@@ -86,6 +90,13 @@ pub struct Terminal {
     held: u128,
     /// Joystick packets received (wraps); lets the host notice silence.
     pub joy_packets: u32,
+    /// Pictures are wanted, and the packets that said so (wraps).
+    pub video: bool,
+    pub video_packets: u32,
+    /// The sound is wanted as well.
+    pub video_sound: bool,
+    /// The page has lost something: send everything again.
+    pub video_afresh: bool,
     /// Set when something other than a packet arrives (a person typing).
     pub typed: bool,
     pub keys: VecDeque<KeyEvent>,
@@ -106,6 +117,10 @@ impl Terminal {
             joy_seen: [0; 2],
             held: 0,
             joy_packets: 0,
+            video: false,
+            video_packets: 0,
+            video_sound: false,
+            video_afresh: false,
             typed: false,
             keys: VecDeque::new(),
             commands: VecDeque::new(),
@@ -143,6 +158,16 @@ impl Terminal {
                     self.joy_seen[port] |= self.joy[port];
                     self.joy_packets = self.joy_packets.wrapping_add(1);
                 }
+            }
+            b'V' => {
+                match a {
+                    b'0' => self.video = false,
+                    b'1' => self.video = true,
+                    b'2' => (self.video, self.video_afresh) = (true, true),
+                    _ => return,
+                }
+                self.video_sound = b == b'1';
+                self.video_packets = self.video_packets.wrapping_add(1);
             }
             b'K' => {
                 if let (Some(hi), Some(lo), b'0' | b'1') = (hex(a), hex(b), c) {

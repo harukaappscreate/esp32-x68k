@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <!--
-  Gamepad / keyboard page for the esp32-x68k firmware (ver 0.2.0 or later).
+  Gamepad / keyboard / screen recording page for the esp32-x68k firmware
+  (ver 0.2.0 or later; pictures and recording from ver 0.3.0).
   Copyright (c) 2026 haruka_apps. MIT License.
 
   Reads gamepads (Gamepad API) and the keyboard, and sends their state to the
@@ -8,6 +9,12 @@
   Packets (see crates/x68k-frontend/src/terminal.rs):
     RS 'J' port hh   joystick state, 1 = pressed: 01 up 02 down 04 left 08 right 20 A 40 B
     RS 'K' hh s      X68000 key (scan code) pressed '1' / released '0'
+    RS 'V' c s 0     the moving picture: '1' send (repeated every second), '2' send
+                     and start afresh, '0' stop; s = '1': with the sound
+  The board answers the last one with chunks of data between the text of its
+  log: what has changed in the video memories (crates/x68k-frontend/src/scene.rs).
+  The picture is drawn here, by the emulator's own code (crates/x68k-view, put
+  into this page as WebAssembly by tools/make_view.py).
   No network access, no libraries.
 -->
 <html lang="ja">
@@ -65,6 +72,8 @@
   .head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 10px; }
   .head h2 { margin: 0; }
   .warn { border-color: var(--lamp); }
+  #screen { display: block; width: 100%; max-width: 640px; margin: 14px auto 0; background: var(--screen); border-radius: 6px; }
+  button.rec { background: var(--lamp); border-color: var(--lamp); color: #1b0d08; font-weight: 700; }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -91,6 +100,18 @@
     </div>
   </section>
 
+  <section id="movie">
+    <h2>画面と録画</h2>
+    <div class="row">
+      <button id="live" disabled>画面を映す</button>
+      <button id="still" disabled>画面を写真に保存</button>
+      <button id="rec" disabled>録画を始める</button>
+      <label class="check"><input type="checkbox" id="hear"> 映している間、音もここで鳴らす</label>
+    </div>
+    <canvas id="screen" width="1280" height="1024" hidden></canvas>
+    <p class="note" id="movieText">録画は、X68000 の画面と音を、動画ファイルにします。</p>
+  </section>
+
   <section>
     <h2>本体の操作</h2>
     <div class="row" id="commands"></div>
@@ -99,6 +120,7 @@
   <section>
     <div class="head"><h2>基板からの記録</h2><button id="copy">コピー</button></div>
     <pre id="log" tabindex="0" aria-label="基板からの記録"></pre>
+    <p class="note" id="version"></p>
     <p class="note">遊んでいる間は、このページを見える所に置いておいてください。ほかのタブで隠れると、パッドを読めなくなります。</p>
   </section>
 </main>
@@ -142,27 +164,30 @@ const joyPacket = (port, bits) => RS + "J" + (port + 1) + hex2(bits);
 const keyPacket = (code, down) => RS + "K" + hex2(code) + (down ? "1" : "0");
 
 /* ---- serial port ---- */
-let port = null, writer = null, reader = null, wanted = false, out = "", writing = false;
+let port = null, writer = null, reader = null, wanted = false, out = "", writing = 0;
+let reopening = false, loopEnd = null;
 const encoder = new TextEncoder();
 
 function setState(on, text) {
   $("state").classList.toggle("on", on);
   $("stateText").textContent = text;
   $("connect").textContent = on ? "切り離す" : "基板とつなぐ";
-  document.querySelectorAll("#commands button").forEach((b) => { b.disabled = !on; });
+  document.querySelectorAll("#commands button, #movie button").forEach((b) => { b.disabled = !on; });
+  if (!on && !reopening) movieOff();
 }
 
 async function flush() {
   if (writing) return;
-  writing = true;
+  const w = writer;
   try {
-    while (out && writer) {
+    while (out && w && w === writer) {
       const chunk = out;
       out = "";
-      await writer.write(encoder.encode(chunk));
+      writing = performance.now();
+      await w.write(encoder.encode(chunk));
     }
   } catch { /* the read loop reports the disconnect */ }
-  writing = false;
+  if (w === writer) writing = 0;
 }
 function send(s) {
   if (!writer) return;
@@ -171,12 +196,31 @@ function send(s) {
 }
 
 async function open(p) {
-  await p.open({ baudRate: 115200 });
+  await p.open({ baudRate: 115200, bufferSize: 65536 });   // large enough for pictures
   port = p;
+  mix.on = false;
+  film.good = false;
   writer = p.writable.getWriter();
+  writing = 0;
   lastSent = [-1, -1];
   setState(true, "基板とつながっています");
-  readLoop(p);
+  loopEnd = readLoop(p);
+}
+
+// Close the port and open it again, without ending a recording.
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+async function reopen() {
+  const p = port;
+  if (!p || reopening) return;
+  reopening = true;
+  try {
+    if (writing) writer.abort().catch(() => {});
+    await Promise.race([reader.cancel(), pause(1000)]);
+    await Promise.race([loopEnd, pause(3000)]);
+    if (!port) { await pause(300); await open(p); }
+  } catch { /* unplugged: the state says so */ }
+  reopening = false;
+  if (!port) movieOff();
 }
 
 async function readLoop(p) {
@@ -186,7 +230,10 @@ async function readLoop(p) {
     for (;;) {
       const { value, done } = await reader.read();
       if (done) break;
-      log(dec.decode(value, { stream: true }));
+      count.bytes += value.length;
+      count.any = performance.now();
+      const text = unmix(value);
+      if (text.length) log(dec.decode(text, { stream: true }));
     }
   } catch { /* unplugged or reset */ }
   try { reader.releaseLock(); } catch { /* already gone */ }
@@ -198,7 +245,7 @@ async function close(text) {
   const p = port;
   port = null;
   try { writer.releaseLock(); } catch { /* already gone */ }
-  writer = null; reader = null; out = "";
+  writer = null; reader = null; out = ""; writing = 0;
   held.clear(); padKeys.fill(0);
   try { await p.close(); } catch { /* already gone */ }
   setState(false, text);
@@ -247,6 +294,416 @@ $("copy").addEventListener("click", async () => {
   }
   setTimeout(() => { $("copy").textContent = "コピー"; }, 1800);
 });
+
+/* ---- pictures from the board ---- */
+// Separates the chunks (0x1E ... 0x1D, see crates/x68k-frontend/src/capture.rs)
+// from the text of the log.
+const CHUNK_MAX = 16384;
+let mix = { on: false, n: 0, wire: new Uint8Array(CHUNK_MAX) };
+let broken = 0;                             // chunks that arrived incomplete
+function unmix(data) {
+  const text = [];
+  for (let i = 0; i < data.length;) {
+    if (!mix.on) {
+      let j = data.indexOf(0x1E, i);
+      if (j < 0) j = data.length;
+      else mix.on = true;
+      for (; i < j; i++) text.push(data[i]);
+      i++;
+      mix.n = 0;
+      continue;
+    }
+    const c = data[i++];
+    if (c === 0x1D) {
+      mix.on = false;
+      const body = unwire(mix.wire, mix.n);
+      if (body && body[0] === 0x41) heard(body.subarray(2));
+      else if (body) chunk(body[0], body[1], body.subarray(2));
+      else lost();
+    } else if (c === 0x1E || mix.n === CHUNK_MAX) {
+      lost();                               // the end is missing
+      mix.on = c === 0x1E;
+      mix.n = 0;
+    } else mix.wire[mix.n++] = c;
+  }
+  return Uint8Array.from(text);
+}
+function unwire(w, n) {
+  const b = new Uint8Array(n);
+  let k = 0;
+  for (let i = 0; i < n; i++) {
+    let c = w[i];
+    if (c === 0x7D) {
+      const d = w[++i];
+      if (i >= n || d < 0x40 || d > 0x62) return null;
+      c = d < 0x60 ? d & 0x1F : [0x7F, 0xFF, 0x7D][d - 0x60];
+    }
+    b[k++] = c ^ 0x20;
+  }
+  if (k < 4) return null;
+  let sum = 0;
+  for (let i = 0; i < k - 2; i++) sum = ((sum << 1 | sum >>> 15) + b[i]) & 0xFFFF;
+  return sum === (b[k - 2] | b[k - 1] << 8) ? b.subarray(0, k - 2) : null;
+}
+// Something did not arrive: the picture is wrong until the board has sent
+// everything again.
+function lost() {
+  broken++;
+  if (film.good) { film.good = false; askPictures(); }
+}
+
+// The part that draws the picture (crates/x68k-view), compressed.
+const VIEW = /* view: */ "7X3bbyTXeWfVqerqanY32aRmRtRwSJ6qJoc3Dcm5cWTOIlAZ4Mj0eFb/goLdAElTdtwtmtbeRGoy68iKEiteIUgEY1cBssFs4gcDu8AuFspinA0WXkAPQiBg86CHLGAEfsiDEeyDH7TS/n7fd6q6+sIZ2bKedloadtW5fN+5fOe7nfOd9n71pa/6nuf5X6m/4B97L5hj/PHk2z9+wcO/4JhJ0bF8vBcq8o10l4Kn2nH+8V4I5Ss4e8bzfWOC0AtDU/H9qBrX/IlK4HvTUc0/9rOTkwdevbpeib76a1/9zd4/M17ln/z6N7524FXCf9r71W96UeU3vvb1bxx6cfT133j51158yatN/N3/9M/cA9Dj9gk+XtY6SP0lebR+Fnasl3mr5oO3HyDLP0yN9ay5PZd6WYickE+tV1nYPGv9VRNm/nNNj08x/zRad5nn1TNN2zF/I4A86+0oTOBodRRd/c8CPzrO/MRkYRKYZwkx+wSf4E4TVZKw4dclzRymYfZ/kVHdL2Xk/xXNTSt7TWm84EyiPPPHkhkwM7RBFnTT6gFaVJ2zQScNbNhJqyz2tyx2p+nXbZi1jqQpXjfznutkPoo966V+dnyrGbBnqJi1Dne0Cnt0KHCSKvtd3VGMFhiNrbD1/l4TdWxk/Y8mPM+1fnzTKmxapd+0yqdvmnlY0ypsWsU1rW4DAgPSHcPBxBwHeMLQmnoWJ4EkdCxyPU4/vuqznHAPDW3d0xluva7f/xn0eJz358EJZ/sYJDHYQ1YEupMT20Fb8x6l5jYnzPquWWhJVkNvTN4bw+bn1VyhTAEtdVKT9xLQDXsjJT+qe0pKROlr3cA6TMFDMeWl+5j8IUy+YPIHMOl/nG3AR7rppKE1nK3M5CgqOQop0EvDPgqmxCUUgFNBIjEYYGBLPRsWNFVk2HBPCcLvKp385T94YzAXnasM4ZEKvSQcAF8hoaKxzMsHMmTHcjRR9tP//VA00RAaqTCMJiKaCGiQNziKDtnJCQi7euooSoFeWu2PYjiENuQohjJYfjGKxcrsZ9iqjGKV3at20hjJZdTJSP9Y4p5fwuSqDK39GGClQ1Vd21Wu7RrXdm2OiKqsBUqpOUQ/9EYwscg908nxuBpJjXhqOR42H5354y/smB+d6FBgkf+VPkqyLsn3XMpJjE7ju7FjfvKalo8A6zWXe8JuuXQsgw+LdAtO7tKxED8op7//WsHh35PHv3e5P5gWXF/0bpg/0Wn64sm3TiiwbpjvuQQ8fr949P6jm81qITe+eKKf+IZ532VCqLxXZL7qMv8qpwN0+O28cWjpu+4FjftQON9UPWdgAf59dwLMq/VbIgfB/ETagDsJNOEYkE1kayJQgoJKvewTv5v9t+PO5DTkcv7x+ceEdWV8MizC+Pj2Xj5IGBJX4G8GCnwwWuBvBwp8OFpAZxxCOi/j5l3LuDn33Zz7U2RcZr/pB+zlK50EEueS54MxxIDAZ6zTqN/HH2bel5pcwBDI3STKpAsJxUCF3We9/aa+tval4MkLHZT7UMtRrCDp6+QZ/mH2cbWbvWpu+tqoD7QMS8TCMwz0DmgTd0jNaGjovoMMFB8wC/CxxjghNkyQmXiB8HjI1OxY+gJZmFT67BjdSeMHgH38ZeVfd5oTWKw+l/C9V8jCwMdqwHwb6VW8JFg6Wx70BpS6iwIT2WQ3m7wFThXbicw/Avysym77hweEkIRoAZp106NEMlIfTUkrTfQLlZ9v+g3DHqIeyQWYI+KMBWfNhjbab9bQ1Ig8jy2wFRtRQajzgf1GkYME+DGapl7GNtnJnxrF00TxFBdPUfEUdvotzZ9abHOYYYpCtJmjHRCrn/2rDrDWOD9YRub5pmkw26VLqRoH2HDIY6EQ0EOV00wSCKii2arMEL4xK452Ilk6Jy0lGzzZfVULXmAZpZuIdBMMkgvGFXSEIko2UV3IQOgWOa9AMLAE+wUSuo23iPRS6ZAJqKhkQ8OCmvhGxo3JijlZNWo8Pikk72iwrwtKVlhSK9ZWMhE8K8gDUIouGpNikGu3oepxfFIOB2ba30eCjJTJZ3iCiA+ViEMmZv4tWTZ+N2GXIzYqyj7Ga8WNYIQRBM0ALtDd9JnNhYKGF+9Q7SKZXpIfOkrt4zl2qq6CjX3H8u5YKPKuVh3PPgcCKjt0/4y6EXu9B+3PmvofGz8u2QaeKuvKJIW4Wr/t+KVfYqzC5IRNGi7Xhq7amD3NVcH3VUkv9HVo+bbSUkRkcFLb5/xXpO3QRMhPcoVeDAEMH8YE4nnLp9ZbAcX9LOhy8o6yk6jbw9Mk0k4uMO2Jwx4TmtSY46PsZ36316MUfblHxdaQGgzkKhX30tKNElEWfNcxWSfOPoL2fWiDXv3fv+LfzIfoB2uF/VTiypDlT4oVU5BOGqz5kHZ/n0vXNR9i6//031o3zEf9t9kb5t63izd7w7zRf1u9Yd7im+N0Jvv1zqTxfKjus9ls6w1ngD2VPVU8o9qqv72jYliq/LuQrfvet1WnfOB1KCXAejQzlszfd5nxQOZ9yUTGlv9+66b/X94u2vUjdOEH/dcHeL2fv27516C1NTCCjf25NNz1/qs2hcMjikgK4lW+YLL/9c1O9nr4Ndie0DORPJcaJ+B+rAwAtFeVkrKCDFdQjK+PRVJVmXCU3W+9yIWbVGQNVaCxoRcdWGF4DLO/bnVAQVxCQJB90Mq7iLrfRakw+/FsUSB7XVI+nO1wBiXlrqR8UEp5q8WUvyvVekvK/GS2BPpPpdDPbL/Qv5WUn9o+oD+QlJ8UKTWQ5v0WaFNWdSwrIwLVvhW/mEIhJ5f5a1ZBrwTqSSxdMn20FhnfjW/iH5/X/NfjG/inz3fxfDeuc4J2qOvw4Rnq1zFV6nh/bse84+aQ4yd/mKj6W0N4PUcZnMoM/YeGvRFzfsAkRQnda1ZJTnwEa971vL4WVAUnq0Iy74N5V218gMn6BPwhKjQjW+sIVzSYzYolk4N8bwbC2fUJ0+9Be8Y3ma6MADJAN42gXlfljtCkN5DteJQ+pPUXYZQV3InLgk234YFyqh+pwXBAZhWCXX03Z1dSXuwax/gg3UNh8IHoRCZXjiAVoU3U1DxER6ibERRtNtFcIinUoUoWUBAIaYjICuqqh7/v+J/T36n5cAwwELqESU+YtImj7FdgpWU/nOr2wBoJ4yhb7PYIr0LJAXr7lMXhktEVI1Tnk81/cEa/H/D7J2coXf+gQenqZw/41vpd50PiMtO0Bw3HNuqZz3/wHkFxwH+1rx+kjds5f9Thax4kk7YJ+ZJM2RpprSa0lragoCTTeIMcm+FQPqHKGJr3Sjc5o8v/LL6gnJ1DoeRJtmENylovmcXju1BznsL39wH5PL/xPsci4PsXXFFkzbvHRidZALksOtaxmIpiuWgbtnaQNGwTtDrTSZoFN8LIYilytWEuC3aWxJl3SZlcrlNDczgmFcragI7yPMWfjaEmcoHS9YKBgbKFQd7yhVMnlo9/KqOTYGaSlE61t+Kkze+TOFmyCXh3N4sg4S55f3Gmq+aKalLLhd2RXCzWZJLZrqPELf+uEAMo4RMMHRcgW73lnzA5WSnWXrKK1RkcZR95XSyaP5L1cAStI4UHypoehn9PGy1SKVmDR28do7chqk2T6k7ciOnJ61egawaIQrjyDBdnPKZ6o1rPCykkqjOiTp3bU9NMNQHwPlLskyLQUyMEy2QO6BPZ5D5MBJmyAMWNljVUoN1To3iaKJ7i4ikqnsLiyRRPLeG/wIi21u2qBQmkygzBtqMDTBrUQbsClxKJcxlszSbW7M8l8QCjTKkpHoHjdQGPdsu6xRfs2tT29KmVbrin2RQD+Ikvkwgc1H3xBc3VVkXz7NgL1op91gbU45eI2B6RCZmuXZeMdcsE6Eob8rrBV3OYhUgxkrLElOAwi8EXANEJq5jStiL2jEiKBP/VsKITuoDBj2wt1zegWEYcGdGKXbPSdZk6McAsV3HizCsAKowrKI3rMq2mP9ZUtqmbBaKkJpzQ0KILn/OEVupCRW5E22JeuuE0xXBa4waSD24Il/g8ZvAMfMeiv8s4JBkJdWDQBrGZz4YtUGxBji14OLbgs2ELFVuYYwsfhm05C176BfFUFE8lx1N5eK8qn61XkWKLcmzRw7FFnw1bVbFVSfBJVn2OqgxMXfCPPsJI0P/OKHqqCQe/IG63XIEHGksjqtP7EBcoVZxXKG8rTsKHVG3BudVUPkk65Hx2hVLEtlTyt35PdYFL3mtJIjtD9xIIBEqtJFmvq92iezlg9yuZ2v3lV5a9H6erFBlLtt1LnaChNtFyrv0EWodtqT+sMIYoXADgaTXTwc9usxnvnmH1dGVPnTJSOVlxvVu2getIq/UdNhytQSFswmThUSp6ZLJKAbZKxKDfbnLJPgVcFWh7m+okFITtvhZsV1jWQHZBi/LpC4JuZ7LF22CVm5BOT4PNR+S2It3go6LKeuIX424GX2zp2VeCDOx5VAnAWsNN3xwAWosqRZtT1c4seW/LIstLl76C9KWsS3ceVI0w2bJQn6vJtvXhdQ1O1uxWNgV5BfraBu3MiZ0tWou9JEONEVInD4ci3dr1UEUTaTkWGZd3vXt5hl9Kv7LrvZqn/7Bc4equ96/zDFNKv7br3c3T/7Jc4fqu9608Iyil7+x6v5Wn//dyhWjX++019GvHXrfX7FV7xV62Wz39qBg1dDgU/YPjKN0a7BmToh53LHz6yqWHWzvmZK2O0cL8XeNgRsn1AZG+pM7TJTv9FeotLbt0AD2rRQ/Cl+aSq6BbSZCtiC/PJVcc/S11ki1ItSvS0qu35zBFV3QmkLptoxScNgZUyK6WKI4khshu0fy7TDsIxv4UrBXYF9dgZkOwAkKYTd2GzIwUy1rHbsvQbGdTXfQgPJLNHZTWpdECZm554QH7vlgROeFdBtDrPZptfvI0oQkDWKLMDG1LHWCuD5ftNVEJ1YFFJSiL0ZktO0uHJv2mW+jLEtWJJe0BzTlpqlhE26A6rjc2MZUtocssCFLfkk6yw/221KUXg+WW4NmW8ddyPstJe7ezuO8WGWrfEt6WdJCDfGh1xEIdsaJZQLek6MLBZi0NNgvNHygXarNCV67fLDa0VXB2Y1f3dTbkiQXAXp7T5pBxYZpoehqoeo0jbi0tw68V9qDzWZp1SDAgYrOfLs0hC1vGlg4wJK8CYtsiFWZydx/lV4Wf7aeb3XQbI0C+cxJ2uZtm23PpVdTFbC7L++YcKyvAZNM8O/4/m7LDa2Cs0NiBF8ySraLg6SbbAyVR6OOgqy2jB6tSR0GYFkb50v01/X7Hff+h+37Tfb+2VvCv1LaPxEQgE9Y5S5JGqz5cMAvIH6ERYzYObdJN16SKdVVSkQ0ogj17aDHdHcOqNtny1RkHCceFz112Jn5L7KesBofjR1hL7WyarsdWt0cugalt2wW0YpIgMQ6HaToOTjoCx2YzhzkIa+eTFGqvsBqwdf+Qg4XVrJZRCj0V2sIU+Rgon8o7OPi+Tth+116WnQez38XaW9qzm3s9e5VHLKgp7PXAELBabtlN/OnpzN/qkTklib2oJuJg0zrJEhOlE7AKtQ1raoqR6YGayMYD2DGWCya1Vq2XZfjqe6klZaTcal0mPfwKNBKbPXDeh9R5H+D0GEtWYEjP02f/ktqPkrJBgQdNRyQ0mDYGYVm5egBFhgVKa31Z1KfWfldcaBC32NewK1o5bYNWpWoTYnoNhrbdg5zAJjLgAJVm6X649GJ70uAsjha9ilJVltoEEVciTbw8aaKwopqO1QphBXjxHUg6S+NYT1HaBBVpVd5ih4nsBple6KrwKa/ih66xV/bY7OWkrdSru00dmR16lEhBVQvWnKqVQwXCztAGgRlGY6dZL405bTQa6Cvw2URzyTpFFB82ZEePY1fDfxv8R8/sAYjFaaKw8/VoC/jdJqjK3JoDTWzP5fZqCLQrIOkNsPj1ZIXwNpC0nliFafgPMCOFGSlMngpAZYuWGG2EUeFCPxu9Z9xII0PrO4Oh89I3RDdCQJ+BUKflmZqIk01wK3gj1YQc9AvoYzFo1Il1e6ZTLqyvUp4G40gVsSjZGzHe0kD8EBtyXoRuT3YldK0gWFNqg6E/8IIa332AMjxQrHFYyYcWSkW+8ITLVhoQ7kuPwVitFJ3slIpmH8lCFxdtpKMgXV2ntk95O9B21yXp5FCnJMOMZESaEYxkxGKziz2YRjIMVpbcaAsDsfi511n4CUQ7kNEYBMsWiDLtD3sE9pp9P1HsTDWfxyde4dazczJkstHm3AwH3Psa62fwFSrKws3QoGVU/Zz9DA0uPbS4JSvkc2Xh9OeSiUux1qdj5pCUZOeYC7Dq6hFk4hGVGqtmgXUTdArPzvn2PgRBrGYZmXAq/FnO9o1h4TkfNmIw9Tm4cuxaiWMHObP3hcIC4bF+NI5/k9d6lT6vrYSncvWcgV9thkVdL+zXrQThAFcPQuXqJihYdNDn6r4Jfxks2ieLLkuHcaTQHkcKq8IDdXKXdRtkcKvGxjpFtitHOUcnxeYb2BbqhvQhUQ/jOCGbSnZk6WUO3ZxVijmzmN0UtVkmdYJaAbZF3c01yFxgyHLggPpaalWoQkfZx6FESbysm58ErJpWeWwT4b4dmwwMa8Ghufw+72Hd+/9uUOtDgwrtnOrvoBrt0e09VosW7bfQcC1VdJ/NoBSBYQxd8giurF72aki/80XxLsFGo3OJKrXqLU5rgcvbF4UmNXPwd6O5OH4HH9rvs2myw7Bq3ljjVK5C10+uKzAMgECDbS/KkC+qJfhpBzbqRSzTZM1elB0yPm+hs8i5jJlah6hYt9fo8OdWNLWB65RCfAnzbVF7sUcdHpt5IbcZA37Df4MNL7uOPQNQTgJBH6Mgt79gnsFnpCxnzU05lYcUjd52hqlx5yVMnx+jl+viHQw4SeucpHVqFFvcGbE0SDtQkwgARh/hgs4jCuRVOyU14feCg0w2UkIl8HwbCzpcDMUNUNwZ65O792AtWpMG4iwxB9zkOXn17r2Xu/rlzgNLH9aphllbe17sYH9Y6+E8Uwxv3BH3BkQmi8BEHC1lpBT9ZqGWao0rRWx3xJ6PtNTsUUnHoslZcrBunPJcKlN0RJyBS5x5K51KVkQnky0VmZ8NK0bQJm0zn/xD52aDRuYKBwBUB5osJYvY1UG0GMM9J5vKQFfc7s6Gm/Ki/ko9H9yNfHBXZH0mGw4IjW3hOBsODhMKMBDueO2DqjtgmAzZ++ZUOIArOcCTj6oKcQUQNwmRKQ7kSjbVB7mpIDcARaFhyjZF0RZIs0eOptksvgwT9EpeP3D1I20NNhYlsTxvbGn5FaS/MTid0jPR161rwL+4zX7Y2h21DW3JzR6qTBaU7iksnow+kYWviANdYJdQhXbDdbOYA9LNwOiaURpXQyfl3Ml6ICGtqNK1UhSp52BWBEylrg0aRKgzUsJoCoyt0zGaR2IkmGpdB2NjcCZL6KxMmN9ffQNLLxV13aoNMaJUmvoglFihGFYOdWk/YtpXZFb62ycy49yfIu+LaaisAGasZwNDNQG4HwB3qXjlOK6l+iuDKIYaAGavJh6cEPti7QrDXbfLYL3cYzjI/qUcDiltEkR9bg5R4qR5Q+xBrOGwvAKM+qbKoyOFDK0Uo4cBxWOZ8CvhjiMPZxZHH2kw7bkDjuHAWpB9H25g4+RrzwXiWD0k4LTrVbIgyLDni/MLki8TLQLS6JH+XBYniapHIkPXc5Oi5MiRjbSQHuxci4maom2g+aIj5VZHGiv3jPNuR+oV7SsXvtqNoixETjGJTlFMJkQxCeQogZpaV3AohXbAJ9XbPWdq+bd7402tq+MUwWv9Tq+J1aWd3tZO0+JxoyXGzxokbqlzbab7SKdJ8FBTKlcn26dp6Uuioiyd6v1Cvm2PdX2tYhaWctdXCjVg2W51c8NpKTeR7LJQaZue/WpDHFhX1N1Vcnwxv+z4Yp0rzvF1ZcTx5UqPcXzluK5C31VDEbV9r9BSvaCo7QWghyVsz2EMV0fNqrYzq9qneL5iUEQxge0S1a4OUu3oTCyfNhOJzETilPl4eCKoyC9jIqKRiVjGRCQ6gZV6rqYHxpmbSTETLsczkerqJEiMU6kOfYTIGV4qmypUk0FlXtl+okuaD+2+G1ea5bYAcwJ9lPZfLQ9p5IYzcYeenwAwHttBnVQceFzwEoFXWvBeecGLF0CU2LxCVTYXXfGqFq+Wi5NNB4VLrmrPlM9Fn2XMgGbUC/wFOKPgCq4rZnnqxFXOBveF1UHjW1ZjQLhdn14chyvY3QB1xM7wk5xQipUsObJTIYCo4aY9Hp12kJQFZ5dpj2jDuJyKF0lOIxycdgXhD/lT+hAhuwvaiAdoQ/25GKFrAyxZ6CQGn7heTra6RVoIKFYuT2Ts6CY+hW4q9ZKg6XPo7fEceu3TO8N0rrZ0rlaH5mp1sG+J7OJdH0oi7+b5BGXVSd4j+wvuVLSFQ7RP5dXth+1ULDWd/0jZdYJpWCvYdXuIXSdkoY5db49h18kIuz59n8KVPpVdJ/RxOXa9PYZdJwW7bidLpIylAVqjsfZI3hIIb8Fs3tDZfKZkhn9BzfBd8thAiDa3vHnq7rpzZfajuHIVrGyOBzxG0TfHkwMclovtupjjkZjjl9XpfhkY06dtKPZCwqPrsr6+YEXp2lXmsMJmXbE3+HbJPsO8q7ojugMjO3FGdtudViRhot1tKotUT9U2OdWvmtgAkScM7n1eVbVOuqYqlQzXtlINj3bhQAOeAzXTr9D7HzuNezWbPRRFUQgLwQ09LldVTbhjZ2MRAL1088BuDpr0kDgK8CoA0mCND6A9Dln9EY/68kw3hF5ZVQ5K3Gmt9Lxdet4qPQdUdKsMW8nF0Emo9v3aHTnyLW6C9mDW9h05FS6+gaVSlhiSW3eazktPtaGf2agRc1mpdyh5XLjMH+3yXLFVJM3wBppRFHdmNfbNS8W3tXi/aUXxvkmGTfpSjZH2FjXUnWFXXWnouDLag7aJpJiRlLJ1AzQ7FH6XuB2ziTUd5NIn1fW9bDdJDTcl5s7ezJngMvlXST1YblTqhaa02RN4pI/NnhyeUiFRzCKKi5knzcFKlggAk3vBo8IfHhZPucUtJ4qH2idvNxVFqYH+YAPr4oSrqRGynJuubZX87b7+qKwsLmx2jvagkR6o7hQAc7/Q5nCh+hCJBDnKJa2wNAZlbrUP0sQwzn6pzeFS9SFCK5CuaoXVUaQw3QPNDMYgQ+6oajZEm8FnIcBhJrFWet4uPQ9SD6MFQWh9d80vfWb9sVrw5zer5mH4fokTGpyibo+b0/DnmlMxvQYcJSGl4ga/luFcjin03D6x+GS4WQy/y+Xbzj9BwSlOAXfqruiaOEEC0bnxdZkS7jKOlIljJehLRhGJORBR6RNShd/X7B0s9WWUnTAbo3jpexEpPwjCuWQSSjjNLvlUxCFDxx135sUDiX4bOoKce6bYwbZPi6GGdjxTuEK0KTfcUYHIOUOjkuunqlqo4lGQrikMFeaQR0dALWcDjIQYbB/p+Vk5S4TzTatyvgl7DXZ1aF+GQ7s6si+zXTrdFMopUxrXos0kgsDkCPTIXDtrvEhHvykjsyPI7FhkZhwywZKMw0Jz2zCuQLHAfzuEhecR7AiWZGyX1Oy4Nt7suPKpHUOXaPl+f41RDTfVHr6/RiUVD+9I6tOa+r01qrGM65HU65r6JlJ3dFOKqWt9i3o7d1L8yVqyy+8/XIM2rNtYF521veU2z1YLL5R1fJC6uewBFdv6a7Khn4qRYzkIjHjfAb5SmetDZQzLPAMCLZV5eqgMIhD0aN0XoA6Xyt3UcqRpOd/m8+RX7ll4mOsrPc3h8mkOfqWn2lLFqa9VnhqwV7ojZ75kp5+5lwpb6tqILbU65szXNWdLXRuxpVZPP/PlcPVdX9dGbClXW2yp5XG2FHmBui6C4RMF/cNJdTtpZxhzN8XoKMTc2cYdSUaoOtcDdGguHR8Rzi7+eYqNqIog410rImbV3VClxcQj6wjOGYjSlKI8HMstgFfzZ9kpYLim1w/XvKuZekC/j6iVI8J7tRz6cCq+Vglf62H4WiV8DtusaKBBHoM6Fv5sCf7sw+DPluEjauVIxB0O9eQXQxQplCvCJxHPyfg68HUXace9bG6Hiwg+pcgrNvomuZxGGNhSFFZpyBg7CiTFCLrNAgluDBhqie8ahW+mca55tXfi7D/E/XrZOyGSSu8WKaVXL5vtv017+dUq7gqVgRQJ6q/Xigulxj3dj/zGcb77zPBTF1PJ6xnu630BGqeeKz1+P6Bc7HS/v7j6EZu+RGxi4x1h3IncfgV2GWNyaxQuu95fNJjQomir8IyhSpwMZ91wMxeiz08e8F4o2Z7uzsG/iMKGUS7kYTXeZ0auMyE14666/idshR6GomILFeXYWpQIshARpX4ywQs3EO+7hCbhhh6Lr+aOuaBLcVYX5hkrV/a0rNyE07ByGVBs5dKc0N3Wxbuwdr13kcmo17TKa3aY+J/iTv74Lrpe0VsneH/E0x3GYMrFKkbuh0Er+Qen4pu8t4xxJlBTdP+/gQ2lphVBIbtnDd6/wKtBGMfKU+Z1d1CeK+iWbNf+807alOGxzU1fTupxpeBEPCJqMXoSgdrkTSQTN31jeU9AeJT9lJMRyVsVghoc7qYfMhCXxVGYjI2Zk5w2xBcbnDHG357ltqT3pbldr4qA4uNO9h3eYYI7WQATI5q1ELXYwOtPffnzpblsCsbnN9Kmxis2OtK/xgE7xWiohgT6IAUBHA2pDV6JYGDnQmyoXOWRSgSWuztNfI4/l3nT4nigQUwAlhWukensygVw6EM/sqLBqAcMRGaJxe3Y1akg1inQuChP/HI8kMzy6lQeDMQSd6u4yUjCwiVKQO5BCFzULrcB8bKIG6g62WIne6GbIAA+IZU25HaEmKUwgcWNVdAjGGsqigYPcPNIPh9itA8PXjIpRjXsesgP6hwux+RljdTm4NVzuJM40WCbPdyfkU4RAylxVr9a+hXrl4yPn13oYETOHWX/qEtoetORnRxIobY1UAIUgI4OJAXCPgFvlvDOj8A7PwTv/Ci882PhnSG8yRF4k0PwJkfhTY6F1yK8mRF4M0PwZkbhzYyF1yC8aAReNAQvGoUXjYUXE97ECLyJIXgTo/AmxsILCW8KR1sPB+CVUwhvoITCG0jK4QGYGWmcGWqcGW2cGW1cHSpRo4cVGavhOoHFiHsB67J/JHeMkdE2EJGz65HzIgS7w2ofTftL+bUwb0KBqLhrY7z8lp5Z7kbJ4owdC64p752wYtUfpfWO3FPQkDM/ty3k3btoSRMBmK/FcqPBpFyGBXUNX2eSFr9Wk2ms5Bn8e4J6CiaKwj7k1QyoFvbfwvQMndv8gxj0s7Iqp0U8ndPoy3O8V8tOy05dk4fmnuRJDiQ13El4VxR65NlOMgtmCgXyKctOkEOeF+RMm0PBC3pJV6HGPyl3QOKeBa8fEOlpQOR53E3EgMgFCYictwsaEDk/wPMGX2zpmdc5FXsvE6hGwTIvQZELGhR5ge7xCxoUOWvnGRS5yKDIRZ7EtnaGz/OUwomdZ2RkaisSOBQzuMYuHNgFWCl5ZOSCWiV7cn+Dj8YW0YbJrocqmjgQGdne9d7IM8qRkUu73rfz9IHIyOVd73fzjHJk5MVd7/U8fSAycmXX+708oxwZubrr/U6ePhAZubDrfSdGv1ZhDV3EJhLukkCY7UhkZNE/+nCTwZ4xaUEiIyt2YcdIDxPETGGnj1E+2E+ncWcQK3cII2yeUZIXh2y7Gbv4ZTl5NStxkrN28SCdh5idlzhJy3wmYHYkTnIeQbmLdJ88xa+UDVwEvcHyx6Ue83KW6Dd5kmvenr3DAyWWT7k6isUxT0m7QHCSZW/PHSSLvOXDLqTzHV6/iN1eOy/3qi7YszyiN0/yWsDgzLsQEI2xFJpAMNwiYyxXQEiIsWRhw5tEZLXi3geZGIZZrjDMclHCLBeFbrgugWmhAz8/dYMEj2jFRQYP2nN2uYd15tX1LCSOZMq6sjyuBCOeO0ULaPQCAhcXJHAxgXBdOEjmZdtrIV3EvjCxsd3ztJBT7fi8xObpTRywwef3xEu2yH0o7Ga1NYaxjXGRZognDWxvnuOQN3netdc1EePPAS4O+pKFlcEudtJUQx5TB9aXPdfFR4EdhLtQel4ZCOAcHIdiKm/1J07nYl7mot99tHNR2zk/3P3Fwe4vltu5ONL9xYHuY1TLYOdL3V8sdX/+5+u+J/t6VCY92WlE9hMWvPq5XsJv42wMNvmMRkGdzSSw/Czv0ZPrbIQRO2y48mVegmt4n0Eg9w6SvDwO0a56IebzQKC8CD31rpRm7eq88DrB1BPBqPfR5igegUBC+J+Ass2LQ+CVQG/fZG/RI2afgyfvF+uUeXSnzGfq1EMQTGmnonGdwiGUswciWM8VRuFw3558RN+CR/ct+Dn69uRI305DwK7QTSBif4bheKz3Zpzfi4cbmbr1/xH608fZsdz+l0aHOP+Aq5KqkBaWL7wZkRcCwkCB05R34ULpgffjCKadqDQ0tUQ1ashNoDbQbQHcetQUzzftOLxMcsfgVjKFIWoFxzhkqZsgFXXzY1PByl070wfpzD5WB66d4v5QNz1jm7JRiku3chFIQ0lutihS7OQh9Afcp/MgPUsDUsR9RS4D6Cbn8hmuUAJaGs9xFxaWrMSX5hJx5c3YJ+bc1QkN3Vnp4xvGJjvsvtzM1U9rubSSDMcmfS+pqjCuIKpPJS+OL3H8DtA+uRuVkZBnOGZVnpjEeapXsdmUxS/jcfZlfQMUO40+4Tats1l4iLuzzkF2I+3QxXyZ7MKRnqjyQK9VF8neynUsqqiH4rLCdEbONLUtTP5U0Xca0NO4HSo4lhhKMEQHD8ewRuBFmVwkZQiPR74Jr/527NeP6ToIqR4bcWiKuSrXntXhMpBzHE2nQYBc9PwGlHRsIE/a+Lbga4p60sAmGJTlBkPWabzHR8m0qzjJ0xtsV13iDpsNuS7TvYBo6h0YuulMUzTjGT3s0DiAYTAc2gATHy6LodADBynlwEwV6ZHle2ugbChp0wNpph+3MwOMeqBaD3egXRRlM3ty59JMfhYgmdFNJKyP23I1FC3vtN4PosS6qlm8+/n7jL4Xu1lT6IekBKXmNu0UW9i0M/TLwAXidgPh1dDsCc2e0OwJPQvPaZFdlBk6vUwyI3uK7sYzaT9Se8lMPe8BWu+XXgh/Jj/9oNfHddIZd9IF3moOwBOy3sl6igHwFXG+q1saVMlkS6ZlRF1LZoqWTOsUDCE3DrkZQT6dw8+RNwrk+R5vaZoll9gb47E36kJAUpLYG0oXDntAInLYde4bCr9RYK8r9ilNF3KTtBznmLEv4awTZ10nvLwIJmUVkVE2HC0OtaPZ1E7rJD8aUUMPpDaKMcFLsz+E3JBo5JE74ntjkUm2D85suQbjz33fL91Na/J7V8EYICTBYZ/XOwXzn6GQrfLiGkf96YH39FZX+ixxTy8f4NCDO4IuCT61/o2DaYqftzAiuAZ/3sLIz1u893ZxKbreFGn6P2/xMQL0+fMW8GXqxdSMx/3HGr6tExbIpdC8t/ST6p1SRmEe+XvDv6RQUQkEfycvkORhrqEfr4h43UcgwiP/hYgK7pYP8h+v4AWopV+ICOS3AeRy7YEL7Cty7p7tC9TAwxbq2B+vGG2Q/+kbZB7WoPwaXveTFRX9yQpT/GRFRX+yIuRPVlQkoUPPuKcuGlDLP5w3nv5AyrOefnz5Hz+pol/8j0m+77tM3yX67sXP//DeUq/+znn+Pon3+PP48/jz+PP48/jz+PP48/jz+PP48/jz+OP9Pw==";
+let view = null;                            // its functions
+const viewReady = (async () => {
+  const packed = Uint8Array.from(atob(VIEW), (c) => c.charCodeAt(0));
+  const code = new Response(new Blob([packed]).stream().pipeThrough(new DecompressionStream("deflate-raw")));
+  view = (await WebAssembly.instantiate(await code.arrayBuffer())).instance.exports;
+})();
+viewReady.catch(() => log("\n[画面] 絵を作る部品を用意できませんでした\n"));
+
+// `good`: everything since the last start afresh has arrived.
+const film = { good: false, serial: -1 };
+const FORMAT = 1;                           // of the data, see scene.rs
+let strange = 0;                            // the format of the board, if it is another one
+let waiting = [];                           // chunks of the frame that is arriving
+function chunk(kind, serial, b) {
+  if (kind === 0x42) {                      // B: begin afresh
+    strange = b.length && b[0] !== FORMAT ? b[0] : 0;
+    film.good = !strange;
+    waiting = [];
+  } else if (serial !== film.serial && film.good) lost();
+  film.serial = (serial + 1) & 0xFF;
+  if (!film.good) return;
+  if (kind !== 0x45) { waiting.push([kind, b]); return; }
+  const v = new DataView(b.buffer, b.byteOffset, b.length);   // E: complete
+  showFilm({ ms: v.getUint32(0, true), chunks: waiting });
+  waiting = [];
+}
+// (Its memory grows when it is first used: `memory.buffer` must come last.)
+function apply(p) {
+  const at = view.input();
+  for (const [kind, b] of p.chunks) {
+    new Uint8Array(view.memory.buffer, at, b.length).set(b);
+    if (!view.chunk(kind, b.length)) lost();
+  }
+}
+// The picture as it is now: its size, RGBA.
+function drawn() {
+  const size = view.draw(), at = view.pixels(), w = size >>> 16, h = size & 0xFFFF;
+  return { w, h, rgba: new Uint8ClampedArray(view.memory.buffer, at, w * h * 4) };
+}
+
+// Put the picture on a canvas, each dot `kx` x `ky` large.
+const small = document.createElement("canvas"), middle = document.createElement("canvas");
+function paint(canvas, p, kx, ky) {
+  if (!p.w || !p.h) return () => {};
+  if (small.width !== p.w || small.height !== p.h) { small.width = p.w; small.height = p.h; }
+  small.getContext("2d").putImageData(new ImageData(p.rgba, p.w, p.h), 0, 0);
+  const g = canvas.getContext("2d", { alpha: false });
+  const k = Math.min(canvas.width / (p.w * kx), canvas.height / (p.h * ky));
+  const w = p.w * kx * k, h = p.h * ky * k;
+  g.fillRect(0, 0, canvas.width, canvas.height);
+  // Enlarge by whole numbers first, so that only the edges get blended when
+  // the size is no multiple.
+  const mw = p.w * Math.ceil(w / p.w - 0.001), mh = p.h * Math.ceil(h / p.h - 0.001);
+  if (middle.width !== mw || middle.height !== mh) { middle.width = mw; middle.height = mh; }
+  const m = middle.getContext("2d");
+  m.imageSmoothingEnabled = false;
+  m.drawImage(small, 0, 0, middle.width, middle.height);
+  g.imageSmoothingEnabled = true;
+  g.imageSmoothingQuality = "high";
+  const again = () => g.drawImage(middle, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
+  again();
+  return again;
+}
+// Every screen fills the X68000's monitor, about 5:4: the dots of 256x256 and
+// 512x512 screens are wider than high, those of the 768x512 one are square.
+const dotShape = (p) => (p.w > 600 ? [1, 1] : [5 * Math.round(512 / p.w), 4 * Math.round(512 / p.h)]);
+
+function fileName(ext) {
+  const d = new Date(), two = (n) => String(n).padStart(2, "0");
+  return `x68k_${d.getFullYear()}${two(d.getMonth() + 1)}${two(d.getDate())}_${two(d.getHours())}${two(d.getMinutes())}${two(d.getSeconds())}.${ext}`;
+}
+function save(blob, ext) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = fileName(ext);
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  return a.download;
+}
+let keep = 0;                               // the message stays until then
+const say = (s, ms = 0) => { $("movieText").textContent = s; keep = performance.now() + ms; };
+
+// Save what is on the X68000's screen, dot for dot. If the picture is not
+// shown, ask the board for it first.
+let photo = 0;                              // give up then
+function takePhoto() {
+  photo = performance.now() + 5000;
+  if (live) { savePhoto(); return; }
+  say("写真を受け取っています…", 6000);
+  film.good = false;
+  send(RS + "V200");
+}
+function savePhoto() {
+  photo = 0;
+  const p = drawn(), big = document.createElement("canvas");
+  if (!p.w || !p.h) return;
+  const k = p.w > 600 ? 2 : p.w > 300 || p.h > 300 ? 1 : 0.5, [kx, ky] = dotShape(p).map((v) => v * k);
+  big.width = p.w * kx;
+  big.height = p.h * ky;
+  paint(big, p, kx, ky);
+  big.toBlob((b) => say(`写真を保存しました：${save(b, "png")}（${p.w}×${p.h} の画面を ${big.width}×${big.height} に拡大）`, 8000), "image/png");
+}
+
+// Live view and recording.
+let live = false, rec = null, asked = 0;
+const count = { from: 0, pictures: 0, bytes: 0, last: 0, any: 0 };
+let due = [], dueTimer = 0;                 // pictures and when to show them
+let shownAt = 0, showAgain = null;
+function showFilm(p) {
+  if (photo && !live) {                     // only for a photo
+    send(RS + "V000");
+    viewReady.then(() => { apply(p); savePhoto(); });
+    return;
+  }
+  if (!live) return;
+  count.pictures++;
+  // With sound, a picture waits for its sound. Reading goes on meanwhile.
+  due.push({ p, at: performance.now() + soundDelay(p.ms) });
+  clearTimeout(dueTimer);
+  showDue();
+}
+function showDue() {
+  const now = performance.now();
+  if (!view) { dueTimer = setTimeout(showDue, 50); return; }
+  let any = false;
+  while (due.length && due[0].at <= now + 2) { apply(due.shift().p); any = true; }
+  if (due.length) dueTimer = setTimeout(showDue, due[0].at - now);
+  if (!any) return;
+  const p = drawn();
+  showAgain = paint($("screen"), p, ...dotShape(p));
+  shownAt = performance.now();
+}
+// A recording needs pictures at a steady pace, also while nothing arrives:
+// its picture and its sound start with the first one of each.
+function steady() {
+  if (!rec) return;
+  if (live && showAgain && performance.now() - shownAt > 40) showAgain();
+  requestAnimationFrame(steady);
+}
+const wantSound = () => $("hear").checked || !!rec;
+const video = (c) => send(RS + "V" + c + (wantSound() ? "10" : "00"));
+const askPictures = () => { if (live) video("2"); };
+function setLive(on) {
+  live = on;
+  $("screen").hidden = !on;
+  $("live").textContent = on ? "映すのをやめる" : "画面を映す";
+  film.good = false;
+  due = [];
+  if (on) askPictures(); else { video("0"); closeSound(); }
+  calls = 0;
+  asked = performance.now();
+  Object.assign(count, { from: asked, pictures: 0, bytes: 0, last: 0 });
+  broken = 0;
+}
+$("live").addEventListener("click", () => {
+  $("live").blur();
+  if (rec) stopRec();
+  if (!live && $("hear").checked) openSound();
+  setLive(!live);
+  if (!live) say("映すのをやめました。");
+});
+$("still").addEventListener("click", () => { $("still").blur(); takePhoto(); });
+
+// The board's sound comes between the pictures: 320 samples at 32 kHz at a
+// time, played here (`out`) and handed to the recording (`film`).
+const LEAD = 0.12;                          // seconds; the way over USB is uneven
+let sound = null;
+function openSound() {                      // from a click only, browsers want that
+  if (sound) return sound;
+  const c = new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
+  const film = c.createMediaStreamDestination(), out = c.createGain();
+  out.connect(c.destination);
+  // Silence all the time: a recording would otherwise begin its sound with
+  // the first piece that arrives, too early for the picture.
+  const quiet = c.createConstantSource();
+  quiet.offset.value = 0;
+  quiet.connect(film);
+  quiet.start();
+  c.resume();
+  sound = { c, film, out, base: null, last: 0, clock: null, breaks: 0, before: [new Float32Array(TAPS), new Float32Array(TAPS)] };
+  setLoud();
+  return sound;
+}
+function setLoud() { if (sound) sound.out.gain.value = $("hear").checked ? 1 : 0; }
+function closeSound() {
+  if (!sound || (live && wantSound())) return;
+  sound.c.close();
+  sound = null;
+}
+// 32 kHz to 48 kHz: three times as many samples, of which every second one is
+// taken. One filter for each of the three places between two samples.
+const TAPS = 32;
+const FIR = [0, 1, 2].map((p) => {
+  const h = Float32Array.from({ length: TAPS }, (_, j) => {
+    const x = j - TAPS / 2 + 1 - p / 3, w = 0.5 + 0.5 * Math.cos(Math.PI * x / (TAPS / 2));
+    return Math.abs(x) < 1e-9 ? 1 : w * Math.sin(Math.PI * x) / (Math.PI * x);
+  });
+  const sum = h.reduce((a, b) => a + b);
+  return h.map((v) => v / sum);
+});
+function heard(b) {
+  if (!sound) return;
+  const v = new DataView(b.buffer, b.byteOffset, b.length);
+  const first = v.getUint32(0, true), ms = v.getUint32(4, true), rate = v.getUint16(8, true);
+  const n = (b.length - 10) >> 2, s = sound, now = s.c.currentTime * 48000;
+  if (rate !== 32000 || n % 2 || !n) return;
+  // In samples of 48 kHz: where this piece belongs.
+  let at = s.base === null ? -1 : s.base + first * 1.5;
+  if (at < now + 200 || at > now + 48000) {
+    if (s.base !== null) s.breaks++;
+    at = Math.round(now + LEAD * 48000);
+    s.base = at - first * 1.5;
+  }
+  if (first !== s.next) s.before.forEach((x) => x.fill(0));
+  s.next = first + n;
+  const buf = s.c.createBuffer(2, n * 1.5, 48000);
+  for (let ch = 0; ch < 2; ch++) {
+    const x = new Float32Array(TAPS + n), y = buf.getChannelData(ch);
+    x.set(s.before[ch]);
+    for (let i = 0; i < n; i++) x[TAPS + i] = v.getInt16(10 + i * 4 + ch * 2, true) / 32768;
+    for (let k = 0; k < y.length; k++) {
+      const i = Math.floor(k * 2 / 3), h = FIR[k * 2 % 3];
+      let sum = 0;
+      for (let j = 0; j < TAPS; j++) sum += h[j] * x[i + j];
+      y[k] = sum;
+    }
+    s.before[ch] = x.slice(n);
+  }
+  const node = s.c.createBufferSource();
+  node.buffer = buf;
+  node.connect(s.film);
+  node.connect(s.out);
+  node.start(at / 48000);
+  s.last = performance.now();
+  // The end of this piece belongs to the board's time `ms`.
+  s.clock = (at + n * 1.5) / 48 - ms;
+}
+// How long a picture taken at the board's time `ms` has to wait for its sound.
+function soundDelay(ms) {
+  if (!sound || sound.clock === null || performance.now() - sound.last > 500) return 0;
+  // (25: until a painted picture gets into a recording.)
+  const d = ms + sound.clock - sound.c.currentTime * 1000 - 25;
+  return d > 0 && d < 1000 ? d : 0;
+}
+$("hear").addEventListener("change", () => {
+  $("hear").blur();
+  if ($("hear").checked && live) openSound();
+  setLoud();
+  if (live) video("1");
+  closeSound();
+});
+
+// The first one: 1280x1024 at 60 pictures per second.
+const FORMATS = ["video/mp4;codecs=avc1.64002A,mp4a.40.2", "video/mp4;codecs=avc1.640028,mp4a.40.2", "video/mp4;codecs=avc1.42E028,mp4a.40.2", "video/mp4",
+  "video/webm;codecs=vp9,opus", "video/webm"];
+function startRec() {
+  const { film } = openSound();
+  rec = {};                                 // the sound is wanted from now on
+  if (live) video("1"); else setLive(true);
+  $("rec").textContent = "録画を止めて保存";
+  $("rec").classList.add("rec");
+  say("録画の準備をしています…", 3000);
+  // Begin when both picture and sound are there.
+  const from = performance.now(), mine = rec;
+  steady();
+  (function wait() {
+    if (rec !== mine) return;
+    const now = performance.now(), ready = shownAt > from && sound && sound.last > from;
+    if (ready || now - from > 3000) beginRec(film.stream); else setTimeout(wait, 30);
+  })();
+}
+function beginRec(heardHere) {
+  const type = FORMATS.find((t) => MediaRecorder.isTypeSupported(t));
+  const stream = $("screen").captureStream(60);
+  heardHere.getAudioTracks().forEach((t) => stream.addTrack(t));
+  const r = new MediaRecorder(stream, { mimeType: type, videoBitsPerSecond: 16e6, audioBitsPerSecond: 256e3 });
+  const parts = [];
+  r.ondataavailable = (e) => { if (e.data.size) parts.push(e.data); };
+  r.onstop = () => {
+    stream.getVideoTracks().forEach((t) => t.stop());
+    const name = save(new Blob(parts, { type: type.split(";")[0] }), type.includes("mp4") ? "mp4" : "webm");
+    say(`動画を保存しました：${name}`, 8000);
+  };
+  r.onstart = () => log(`\n[録画] 形式 ${r.mimeType}\n`);
+  r.start(1000);
+  Object.assign(rec, { r, from: performance.now() });
+}
+function stopRec() {
+  if (!rec) return;
+  const { r } = rec;
+  rec = null;
+  if (r && r.state !== "inactive") r.stop();
+  $("rec").textContent = "録画を始める";
+  $("rec").classList.remove("rec");
+  if (live) video("1");
+  setTimeout(closeSound, 500);
+}
+$("rec").addEventListener("click", () => { $("rec").blur(); if (rec) stopRec(); else startRec(); });
+
+function movieOff() {
+  stopRec();
+  live = false;
+  $("screen").hidden = true;
+  $("live").textContent = "画面を映す";
+  due = [];
+  closeSound();
+}
+// No pictures any more: note down what is known, and try again with the port
+// closed and opened. That also tells which side has stopped.
+let calls = 0;
+function stalled(now) {
+  const hangs = writing && now - writing > 500 ? ((now - writing) / 1000).toFixed(1) + " 秒前から" : "なし";
+  log(`\n[画面] 届かなくなりました。送り終わらない指示 ${hangs}、最後に何か届いたのは ${((now - count.any) / 1000).toFixed(1)} 秒前、欠けた回数 ${broken}\n`);
+  if (!count.last || calls++ >= 2) return;
+  reopen().then(() => {
+    if (!port || !live) return;
+    log("\n[画面] つなぎ直して、もう一度頼みました\n");
+    asked = performance.now();
+    askPictures();
+  });
+}
+setInterval(() => {
+  const now = performance.now();
+  if (photo && now > photo) {
+    photo = 0;
+    if (!live) { send(RS + "V000"); say("写真を受け取れませんでした。もう一度押してみてください。", 6000); }
+  }
+  if (!live || !port) return;
+  // The board stops without this.
+  if (film.good) video("1"); else askPictures();
+  if (now - count.from < 900) return;
+  const { pictures, bytes } = count, s = (now - count.from) / 1000;
+  Object.assign(count, { from: now, pictures: 0, bytes: 0, last: pictures ? now : count.last });
+  if (pictures) calls = 0;
+  if (strange) {
+    say(strange > FORMAT ? "このページは、基板のファームウェアより古い版です。新しい pad.html を開き直してください。"
+      : "基板のファームウェアが、このページより古い版です。新しいファームウェアを書き込んでください。", 1500);
+    return;
+  }
+  if (!pictures && now - Math.max(count.last, asked) > 3000) {
+    if (now - Math.max(count.last, asked) < 4000) stalled(now);
+    say(`画面が届いていません（基板から 1 秒に ${(bytes / 1024 / s).toFixed(1)} KB、欠けた回数 ${broken}）。ページかファームウェアの、どちらかが古い版のときも、こうなります。`, 1500);
+    return;
+  }
+  const rate = (pictures / s).toFixed(1);
+  if (rec && rec.r) {
+    const s = Math.floor((now - rec.from) / 1000);
+    say(`録画中 ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}　1 秒に ${rate} 枚${sound && now - sound.last > 2000 ? "　音が届いていません" : ""}`);
+  } else if (now > keep) say(`画面を映しています　1 秒に ${rate} 枚（${Math.round(bytes / 1024 / s)} KB）${broken ? `　欠けた回数 ${broken}` : ""}`);
+}, 1000);
 
 /* ---- emulator commands (Ctrl+] then a letter) ---- */
 [["画面の切り替え", "v"], ["上下の向き", "o"], ["色の調子", "c"], ["記録と速さを出す", "s"], ["実機の速さ / 全速力", "p"],
@@ -431,6 +888,8 @@ function tick() {
 }
 
 /* ---- start ---- */
+const VERSION = "0.3.0";
+$("version").textContent = `このページの版: ${VERSION}`;
 views.forEach((v) => { v.querySelector(".name").textContent = "パッドをつないで、どれかボタンを押してください"; });
 drawMap(0); drawMap(1);
 setState(false, "基板とつながっていません");

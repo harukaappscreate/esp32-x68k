@@ -43,11 +43,81 @@ pub const TVRAM_SIZE: usize = 0x80000;
 pub const GVRAM_WORDS: usize = 512 * 512;
 pub const GVRAM_SIZE: usize = GVRAM_WORDS * 2;
 
+/// Which blocks of 256 bytes of the video memories have been written to, for
+/// whoever keeps a copy (`x68k_frontend::scene`): 2048 blocks of GVRAM, then
+/// 2048 of TVRAM.
+pub struct Written(Box<[u8; Written::BLOCKS]>);
+
+impl Written {
+    pub const BLOCKS: usize = 4096;
+    /// First block of TVRAM.
+    pub const TVRAM: usize = 2048;
+    /// Not written to since `take`.
+    pub const NO: u8 = 0;
+    /// Something was written.
+    pub const YES: u8 = 1;
+    /// All of it was set to 0, and nothing written after that.
+    pub const CLEARED: u8 = 2;
+    /// Kept inside, together with `NO`: there may be something else than 0.
+    const USED: u8 = 4;
+
+    fn new() -> Self {
+        Written(vec![Self::YES; Self::BLOCKS].into_boxed_slice().try_into().unwrap())
+    }
+
+    /// A byte at offset `o` in GVRAM.
+    #[inline(always)]
+    fn gvram(&mut self, o: usize) {
+        self.0[(o >> 8) & 2047] = Self::YES;
+    }
+
+    /// A byte at offset `o` in TVRAM.
+    #[inline(always)]
+    fn tvram(&mut self, o: usize) {
+        self.0[Self::TVRAM | (o >> 8) & 2047] = Self::YES;
+    }
+
+    /// Everything counts as written to.
+    pub fn set_all(&mut self) {
+        self.0.fill(Self::YES);
+    }
+
+    pub fn get(&self, block: usize) -> u8 {
+        self.0[block & (Self::BLOCKS - 1)] & !Self::USED
+    }
+
+    /// How many blocks from `block` on (a multiple of 16) are `NO`, up to the
+    /// end, counted in 16s.
+    pub fn quiet(&self, block: usize) -> usize {
+        self.0[block..].chunks_exact(16).take_while(|c| c.iter().fold(0, |a, b| a | b) & !Self::USED == Self::NO).count() * 16
+    }
+
+    /// What happened to a block since the last time.
+    pub fn take(&mut self, block: usize) -> u8 {
+        let state = &mut self.0[block & (Self::BLOCKS - 1)];
+        let how = *state & !Self::USED;
+        *state = if Self::all_zero(*state) { Self::NO } else { Self::USED };
+        how
+    }
+
+    /// Is a block with this state (see `as_ptr`) known to hold only 0?
+    #[inline(always)]
+    pub fn all_zero(state: u8) -> bool {
+        state & !Self::CLEARED == 0
+    }
+
+    /// The states of all blocks, for `all_zero`.
+    pub fn as_ptr(&self) -> *const u8 {
+        self.0.as_ptr()
+    }
+}
+
 /// Memory arrays (large ones live in PSRAM on the ESP32).
 pub struct Memory {
     pub ram: Vec<u8>,
     pub gvram: Vec<u8>,
     pub tvram: Vec<u8>,
+    pub written: Written,
     /// Non-zero byte count per TVRAM row (1024 rows across all 4 planes, max 512).
     pub tvram_row_nz: Vec<u16>,
     pub sram: Vec<u8>,
@@ -65,6 +135,8 @@ impl Memory {
     pub fn set_gvram_word(&mut self, i: usize, w: u16) {
         self.gvram[i] = w as u8;
         self.gvram[0x40000 + i] = (w >> 8) as u8;
+        self.written.gvram(i);
+        self.written.gvram(0x40000 + i);
     }
 
     #[inline(always)]
@@ -72,6 +144,7 @@ impl Memory {
         let old = self.tvram[o];
         if old != v {
             self.tvram[o] = v;
+            self.written.tvram(o);
             let row = (o & 0x1FFFF) >> 7;
             if old == 0 {
                 self.tvram_row_nz[row] += 1;
@@ -90,6 +163,7 @@ impl Memory {
             if old != new {
                 d[0] = new[0];
                 d[1] = new[1];
+                self.written.tvram(o);
                 self.count_tvram_row(o, &old, &new);
             }
         }
@@ -107,6 +181,7 @@ impl Memory {
             let new = (old & keep) | (v & !keep);
             if old != new {
                 unsafe { p.write(new) };
+                self.written.tvram(o);
                 self.count_tvram_row(o, &old.to_ne_bytes(), &new.to_ne_bytes());
             }
         }
@@ -212,6 +287,7 @@ impl X68kBus {
         let ram = vec![0; ram_size as usize];
         let gvram = vec![0; GVRAM_SIZE];
         let tvram = vec![0; TVRAM_SIZE];
+        let written = Written::new();
         let sprite = Sprite::new();
         let vc = VideoCtrl::new();
         let tvram_row_nz = vec![0; 1024];
@@ -244,6 +320,7 @@ impl X68kBus {
             ram,
             gvram,
             tvram,
+            written,
             tvram_row_nz,
             sram,
             cgrom: cg,
@@ -507,6 +584,7 @@ impl X68kBus {
             let sh = (p & 1) * 4;
             let b = &mut g[byte_off];
             *b = (*b & !(0x0F << sh)) | (((v as u8) & 0x0F) << sh);
+            self.mem.written.gvram(byte_off);
             return;
         }
         let page = off >> 19;
@@ -518,20 +596,25 @@ impl X68kBus {
                     let sh = (page & 1) * 4;
                     let b = &mut g[byte_off];
                     *b = (*b & !(0x0F << sh)) | (((v as u8) & 0x0F) << sh);
+                    self.mem.written.gvram(byte_off);
                 }
             }
             1 => {
                 if page < 2 && mask & 0x00FF != 0 {
-                    g[((page as usize) << 18) + i] = v as u8;
+                    let byte_off = ((page as usize) << 18) + i;
+                    g[byte_off] = v as u8;
+                    self.mem.written.gvram(byte_off);
                 }
             }
             _ => {
                 if page == 0 {
                     if mask & 0x00FF != 0 {
                         g[i] = v as u8;
+                        self.mem.written.gvram(i);
                     }
                     if mask & 0xFF00 != 0 {
                         g[0x40000 + i] = (v >> 8) as u8;
+                        self.mem.written.gvram(0x40000 + i);
                     }
                 }
             }
@@ -551,6 +634,8 @@ impl X68kBus {
                 Some(b) => {
                     b[0] = hi as u8;
                     b[1] = lo as u8;
+                    self.mem.written.gvram(i);
+                    self.mem.written.gvram(i + 1);
                     true
                 }
                 None => false,
@@ -568,6 +653,8 @@ impl X68kBus {
         if let Some(b) = g.get_mut(i..i + 2) {
             b[0] = (b[0] & keep) | ((hi as u8 & 0x0F) << sh);
             b[1] = (b[1] & keep) | ((lo as u8 & 0x0F) << sh);
+            self.mem.written.gvram(i);
+            self.mem.written.gvram(i + 1);
         }
         true
     }
@@ -640,6 +727,8 @@ impl X68kBus {
             if r21 & (1 << p) != 0 {
                 let base = p * 0x20000;
                 self.mem.tvram.copy_within(base + src..base + src + 512, base + dst);
+                self.mem.written.tvram(base + dst);
+                self.mem.written.tvram(base + dst + 256);
             }
         }
         let dst_row = ((r22 & 0xFF) as usize) * 4;
@@ -653,30 +742,29 @@ impl X68kBus {
     fn graphic_clear(&mut self) {
         let planes = self.crtc.regs[21] & 0xF;
         let mode = self.gv_mode();
-        if mode & 3 == 3 {
-            self.mem.gvram.fill(0);
-        } else if mode & 3 == 1 {
-            if planes & 3 != 0 {
-                self.mem.gvram[..0x40000].fill(0);
+        // Bits that are set to 0 in the two halves of the memory.
+        let masks = match mode & 3 {
+            3 => [0xFF; 2],
+            1 => [planes & 3 != 0, planes & 0xC != 0].map(|on| if on { 0xFF } else { 0 }),
+            _ => [planes, planes >> 2].map(|p| (p as u8 & 1) * 0x0F | (p as u8 >> 1 & 1) * 0xF0),
+        };
+        for (half, mask) in masks.into_iter().enumerate() {
+            if mask == 0 {
+                continue;
             }
-            if planes & 0xC != 0 {
-                self.mem.gvram[0x40000..].fill(0);
-            }
-        } else {
-            let lo_mask = (if planes & 1 != 0 { 0x0Fu8 } else { 0 }) | (if planes & 2 != 0 { 0xF0u8 } else { 0 });
-            let hi_mask = (if planes & 4 != 0 { 0x0Fu8 } else { 0 }) | (if planes & 8 != 0 { 0xF0u8 } else { 0 });
-            if lo_mask == 0xFF {
-                self.mem.gvram[..0x40000].fill(0);
-            } else if lo_mask != 0 {
-                for b in &mut self.mem.gvram[..0x40000] {
-                    *b &= !lo_mask;
+            // Many programs clear a page before every picture, though there
+            // is something in a part of it only: leave out what is 0 already.
+            let blocks = self.mem.gvram[half * 0x40000..][..0x40000].chunks_exact_mut(256);
+            for (bytes, state) in blocks.zip(&mut self.mem.written.0[half * 1024..]) {
+                if Written::all_zero(*state) {
+                    continue;
                 }
-            }
-            if hi_mask == 0xFF {
-                self.mem.gvram[0x40000..].fill(0);
-            } else if hi_mask != 0 {
-                for b in &mut self.mem.gvram[0x40000..] {
-                    *b &= !hi_mask;
+                if mask == 0xFF {
+                    bytes.fill(0);
+                    *state = Written::CLEARED;
+                } else {
+                    bytes.iter_mut().for_each(|b| *b &= !mask);
+                    *state = Written::YES;
                 }
             }
         }
@@ -1128,6 +1216,15 @@ impl X68kBus {
             self.mem.ram[a + 1] = val as u8;
             return Ok(());
         }
+        if addr >> 21 == 0xC00000 >> 21 && self.gv_mode() == 1 {
+            // 256 colours: one byte per pixel, one page after the other.
+            let i = ((addr & 0x1F_FFFF) >> 1) as usize;
+            if let Some(b) = self.mem.gvram.get_mut(i) {
+                *b = val as u8;
+                self.mem.written.gvram(i);
+            }
+            return Ok(());
+        }
         match addr {
             0xC00000..=0xDFFFFF => {
                 self.gvram_write(addr - 0xC00000, val, 0xFFFF);
@@ -1297,6 +1394,19 @@ impl m68k::Bus for X68kBus {
         false
     }
 
+    #[inline(always)]
+    fn low_bytes(&mut self, addr: u32, words: u32) -> Option<&mut [u8]> {
+        if addr >> 21 != 0xC00000 >> 21 || self.gv_mode() != 1 {
+            return None;
+        }
+        let i = ((addr & 0x1F_FFFF) >> 1) as usize;
+        let dots = self.mem.gvram.get_mut(i..i + words as usize)?;
+        // At most 32 dots: one block of 256 or two.
+        self.mem.written.gvram(i);
+        self.mem.written.gvram(i + words as usize - 1);
+        Some(dots)
+    }
+
     fn reset_instruction(&mut self) {
         self.rom_overlay = false;
         self.sync_fast_ram();
@@ -1426,6 +1536,7 @@ impl DmaCtx<'_> {
                 let i = (((addr - 0xC00000) & 0x7FFFF) >> 1) as usize;
                 let off = if addr & 1 != 0 { i } else { 0x40000 + i };
                 self.mem.gvram[off] = v;
+                self.mem.written.gvram(off);
             }
             _ => return false,
         }

@@ -579,7 +579,7 @@ fn opm_fm_produces_tone() {
     let mut prev = 0i32;
     let mut rising_crossings = 0u32;
     for _ in 0..4800 {
-        let (l, r) = synth.next_sample();
+        let (l, r) = one_sample(&mut synth);
         assert_eq!(l, r);
         peak = peak.max(l.abs());
         if prev <= 0 && l > 0 {
@@ -595,10 +595,117 @@ fn opm_fm_produces_tone() {
     synth.write_reg(0x08, 0x00);
     let mut tail_peak = 0i32;
     for _ in 0..24_000 {
-        let (l, _) = synth.next_sample();
+        let (l, _) = one_sample(&mut synth);
         tail_peak = l.abs();
     }
     assert!(tail_peak < peak / 4, "expected decay after key off: tail={tail_peak} peak={peak}");
+}
+
+fn one_sample(synth: &mut x68k_core::opm::OpmSynth) -> (i32, i32) {
+    let (mut l, mut r) = ([0], [0]);
+    synth.run(&mut l, &mut r);
+    (l[0], r[0])
+}
+
+/// However many samples are made in one go, they are the same: with every
+/// algorithm, feedback, noise and the LFO, while envelopes begin and end.
+#[test]
+fn opm_blocks_match_single_samples() {
+    use x68k_core::opm::{OpmSynth, BLOCK};
+    let mut seed = 1u64;
+    let mut random = move |n: u32| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as u32 % n
+    };
+    for round in 0..40 {
+        let mut regs = [0u8; 256];
+        for (a, v) in regs.iter_mut().enumerate().skip(0x18) {
+            *v = random(256) as u8;
+            if (0x20..0x28).contains(&a) {
+                *v = *v & 0x38 | 0xC0 | (a as u8 + round) & 7;
+            }
+            if (0x60..0x80).contains(&a) {
+                *v &= 0x3F;
+            }
+        }
+        regs[0x0F] = if round % 2 == 0 { 0x90 } else { 0 };
+        regs[0x18] = 0xC0 + round;
+        let (mut a, mut b) = (OpmSynth::new(32_000), OpmSynth::new(32_000));
+        a.load_regs(&regs);
+        b.load_regs(&regs);
+        let mut loud = false;
+        for step in 0..60 {
+            let key = random(8) as u8 | if step % 3 == 2 { 0 } else { (random(16) << 3) as u8 };
+            a.write_reg(8, key);
+            b.write_reg(8, key);
+            let n = 1 + random(BLOCK as u32) as usize;
+            let (mut l, mut r) = ([0; BLOCK], [0; BLOCK]);
+            a.run(&mut l[..n], &mut r[..n]);
+            for i in 0..n {
+                assert_eq!((l[i], r[i]), one_sample(&mut b), "round {round}, step {step}, sample {i} of {n}");
+                loud |= l[i] != 0;
+            }
+        }
+        assert!(loud, "round {round}");
+    }
+}
+
+/// The clearing circuit leaves out blocks that are known to be 0. However the
+/// memory was written to, and whoever looked at what has changed: afterwards
+/// it is the same as if everything had been cleared.
+#[test]
+fn graphic_clear_forgets_nothing() {
+    use x68k_core::bus::Written;
+    let mut b = bus();
+    let mut x = 1u32;
+    let mut random = move |n: u32| {
+        x = x.wrapping_mul(69069).wrapping_add(1);
+        (x >> 12) % n
+    };
+    for round in 0..300 {
+        // 16 or 256 colours, or 65536.
+        let mode = [0u16, 1, 1, 3][random(4) as usize];
+        b.write_word(0xE80028, mode << 8).unwrap();
+        for _ in 0..random(40) {
+            // The pages follow each other in steps of 512 KB.
+            let (at, v) = (0xC00000 + random(4) * 0x80000 + random(0x3FFF0) * 2, random(0x10000));
+            // What this mode does not have is refused.
+            match random(5) {
+                0 => drop(b.write_byte(at + 1, v as u8)),
+                1 => drop(b.write_word(at, 0)),
+                2 => drop(b.try_write_long_fast(at, v << 16 | 0x55) || b.try_write_long_io(at, v << 16 | 0x55)),
+                3 => {
+                    if let Some(dots) = b.low_bytes(at, 16) {
+                        dots.fill(v as u8);
+                    }
+                }
+                _ => drop(b.write_word(at, v as u16)),
+            }
+        }
+        for _ in 0..random(3) * 700 {
+            b.mem.written.take(random(Written::TVRAM as u32) as usize);
+        }
+        let planes = random(16) as u16;
+        let mut want = b.mem.gvram.clone();
+        for (half, bytes) in want.chunks_exact_mut(0x40000).enumerate() {
+            let p = planes >> (2 * half) & 3;
+            let mask = match mode {
+                3 => 0xFF,
+                1 => if p != 0 { 0xFF } else { 0 },
+                _ => (p & 1) * 0x0F | (p >> 1) * 0xF0,
+            };
+            bytes.iter_mut().for_each(|v| *v &= !(mask as u8));
+        }
+        b.write_word(0xE8002A, planes).unwrap();
+        b.write_word(0xE80480, 2).unwrap();
+        assert!(b.mem.gvram == want, "round {round}, mode {mode}, planes {planes:X}");
+        for block in 0..Written::TVRAM {
+            // SAFETY: there is a state for every block.
+            if Written::all_zero(unsafe { *b.mem.written.as_ptr().add(block) }) {
+                assert!(want[block * 256..][..256].iter().all(|&v| v == 0), "round {round}, block {block}");
+            }
+        }
+    }
 }
 
 #[test]

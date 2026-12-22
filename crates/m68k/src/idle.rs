@@ -167,8 +167,8 @@ impl Cpu {
             // BRA, Bcc (short), not BSR. Leaving the loop ends the watch.
             0x6 => return if op & 0x0F00 != 0x0100 && op & 0xFF != 0 { ANY } else { NO },
             0x7 if op & 0x0100 == 0 => return ANY,
-            // CMP <ea>,Dn / AND <ea>,Dn
-            0xB | 0xC if op & 0x0100 == 0 && size < 8 => (size, 2, None),
+            // OR / SUB / CMP / AND / ADD <ea>,Dn
+            0x8 | 0x9 | 0xB..=0xD if op & 0x0100 == 0 && size < 8 => (size, 2, None),
             _ => return NO,
         };
         let disp = |off: u32| word(off).map(|w| w as u16 as i16 as i32 as u32);
@@ -320,6 +320,9 @@ mod tests {
         assert!(n > 100_000, "{n}");
         // tst.w (a0) / beq.s loop / subq.w #1,(a0) / bra.s loop
         assert!(compare(&[0x4A50, 0x67FC, 0x5350, 0x60F8]) > 100_000);
+        // Until enough time has passed: move.w (a0),d0 / sub.w d1,d0 /
+        // cmpi.w #4,d0 / bls.s loop / addq.w #1,d7 / clr.w (a0) / bra.s loop
+        assert!(compare(&[0x3010, 0x9041, 0x0C40, 0x0004, 0x63F6, 0x5247, 0x4250, 0x60F0]) > 100_000);
     }
 
     #[test]
@@ -347,6 +350,10 @@ mod tests {
         assert_eq!(compare(&[0xC141, 0x4A50, 0x60FA]), 0);
         // move.w (a0)+,d0 / subq.l #2,a0 / bra.s loop
         assert_eq!(compare(&[0x3018, 0x5588, 0x60FA]), 0);
+        // add.w d1,d0 / bra.s loop
+        assert_eq!(compare(&[0xD041, 0x60FC]), 0);
+        // sub.w (a0),d0 / or.w d1,d0 / addq.w #1,d0 / bra.s loop
+        assert_eq!(compare(&[0x9050, 0x8041, 0x5240, 0x60F8]), 0);
         // tst.b $E90000 (unknown to the bus here: a bus error loop is fine,
         // but it must not count as idle)
         assert_eq!(compare(&[0x4A39, 0x00E9, 0x0000, 0x60F8]), 0);

@@ -4,6 +4,7 @@
 //! Copyright (c) 2026 haruka_apps. MIT License.
 
 mod png;
+mod video;
 
 use std::time::Instant;
 use x68k_core::host::{Display, Input, KeyEvent};
@@ -33,6 +34,9 @@ struct Args {
     lcd_png: Option<String>,
     wav: Option<String>,
     wav_start: u64,
+    video: Option<String>,
+    /// First frame of the sound and the video.
+    video_start: u64,
 }
 
 fn usage() -> ! {
@@ -44,7 +48,8 @@ fn usage() -> ! {
          \x20              [--joy FRAME:PORT:BITS,...]  (joystick state from that frame on; bits in hex:\n\
          \x20               01 up, 02 down, 04 left, 08 right, 20 A, 40 B)\n\
          \x20              [--lcd-png PREFIX]  (PREFIX_fit.png / PREFIX_crop.png: what a 320x240 panel shows)\n\
-         \x20              [--wav out.wav] [--wav-start FRAME]  (48 kHz stereo 16-bit PCM)\n\n\
+         \x20              [--wav out.wav] [--wav-start FRAME]  (48 kHz stereo 16-bit PCM)\n\
+         \x20              [--video out.mp4] [--video-start FRAME]  (with sound, 60 pictures/s; needs ffmpeg)\n\n\
          --bench: boot 900 frames (Human68k reaches A> at about frame 540), then\n\
          \x20        time 600 frames at the prompt. Same condition as on the ESP32."
     );
@@ -89,6 +94,8 @@ fn parse_args() -> Args {
         lcd_png: None,
         wav: None,
         wav_start: 0,
+        video: None,
+        video_start: 0,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -117,6 +124,8 @@ fn parse_args() -> Args {
             "--lcd-png" => a.lcd_png = Some(val()),
             "--wav" => a.wav = Some(val()),
             "--wav-start" => a.wav_start = val().parse().unwrap_or_else(|_| usage()),
+            "--video" => a.video = Some(val()),
+            "--video-start" => a.video_start = val().parse().unwrap_or_else(|_| usage()),
             "--ram" => a.ram_mb = val().parse().unwrap_or_else(|_| usage()),
             _ => usage(),
         }
@@ -520,7 +529,11 @@ fn main() {
     let wav_rate = 48_000u32;
     let mut wav_samples: Vec<i16> = Vec::new();
     let mut frame_pcm: Vec<i16> = Vec::new();
-    if args.wav.is_some() {
+    let sound = args.wav.is_some() || args.video.is_some();
+    // The WAV file starts with the video if there is one.
+    let sound_start = if args.video.is_some() { args.video_start } else { args.wav_start };
+    let mut video: Option<video::Video> = None;
+    if sound {
         m.enable_audio(wav_rate);
     }
     let start = Instant::now();
@@ -561,11 +574,20 @@ fn main() {
         for &(_, port, bits) in args.joy.iter().filter(|e| e.0 == frames) {
             m.set_joy(port, bits);
         }
-        if args.wav.is_some() {
+        if sound {
             frame_pcm.clear();
             m.render_audio(&mut frame_pcm);
-            if frames >= args.wav_start {
+            // The sound of a frame comes before the picture at its end.
+            if frames > sound_start || (frames == sound_start && args.video.is_none()) {
                 wav_samples.extend_from_slice(&frame_pcm);
+            }
+        }
+        if let Some(path) = args.video.as_deref().filter(|_| frames >= args.video_start) {
+            let v = video.get_or_insert_with(|| video::Video::new(path, m.cycles()));
+            if v.due(m.cycles()) {
+                let mut g = FrameGrab { w: 0, h: 0, rgb: vec![] };
+                x68k_core::host::present(&m, &mut g);
+                v.picture(m.cycles(), g.w as usize, g.h as usize, &g.rgb);
             }
         }
         if frames >= args.key_start {
@@ -694,7 +716,8 @@ fn main() {
         png::write_rgb(p, g.w, g.h, &g.rgb).expect("png");
         eprintln!("wrote {} ({}x{})", p, g.w, g.h);
     }
-    if let Some(path) = &args.wav {
+    let video_wav = args.video.as_ref().map(|v| format!("{}.wav", v));
+    for path in args.wav.iter().chain(&video_wav) {
         let n_frames = wav_samples.len() / 2;
         let data_bytes = (wav_samples.len() * 2) as u32;
         let mut buf = Vec::with_capacity(44 + data_bytes as usize);
@@ -733,5 +756,9 @@ fn main() {
             m.bus.opm.keyon_count,
             m.bus.adpcm.bytes_played
         );
+    }
+    if let (Some(v), Some(wav)) = (video, video_wav) {
+        v.finish(&wav);
+        std::fs::remove_file(wav).ok();
     }
 }

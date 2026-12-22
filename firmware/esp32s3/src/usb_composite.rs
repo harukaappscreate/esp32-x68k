@@ -24,6 +24,7 @@ use esp_hal::delay::Delay;
 use esp_hal::time::{Duration, Instant};
 use esp_hal::usb::otg::embassy_usb_device::{Bus, Config, Driver};
 use esp_hal::usb::otg::Usb;
+use x68k_frontend::capture::Chunks;
 
 pub const SAMPLE_RATE: u32 = 32_000;
 const PCM_CAP_FRAMES: usize = 2048; // 64 ms at 32 kHz
@@ -50,6 +51,16 @@ pub static USB_BOOTLOADER_REQ: AtomicBool = AtomicBool::new(false);
 pub static USB_ISO_PACKETS: AtomicU32 = AtomicU32::new(0);
 pub static USB_ISO_UNDERRUNS: AtomicU32 = AtomicU32::new(0);
 pub static USB_ISO_RESETS: AtomicU32 = AtomicU32::new(0);
+/// The longest time between two polls, in cycles, and how many were so long
+/// that a packet of the sound may have missed its millisecond.
+pub static USB_LONGEST_GAP: AtomicU32 = AtomicU32::new(0);
+pub static USB_LONG_GAPS: AtomicU32 = AtomicU32::new(0);
+/// 0.9 ms at 240 MHz.
+const LONG_GAP: u32 = 216_000;
+/// How often the way from the computer was opened again (`watch_out`).
+pub static USB_OUT_REPAIRS: AtomicU32 = AtomicU32::new(0);
+/// Packets received on the serial port.
+pub static USB_OUT_PACKETS: AtomicU32 = AtomicU32::new(0);
 
 /// 64-entry sine wave LUT (amplitude ±6000); 32,000 Hz / 64 = exact 500 Hz.
 const SINE64: [i16; 64] = [
@@ -265,6 +276,13 @@ impl PcmRing {
         }
     }
 
+    /// Drop up to `frames` stereo frames.
+    pub fn skip(&mut self, frames: usize) {
+        let n = frames.min(self.len_frames);
+        self.tail = (self.tail + n) % PCM_CAP_FRAMES;
+        self.len_frames -= n;
+    }
+
     /// Pop up to `frames` stereo frames into `dst` (little-endian `i16` pairs).
     /// Returns the number of real frames popped; any remainder is zero-padded.
     fn pop_le_bytes(&mut self, frames: usize, dst: &mut [u8]) -> usize {
@@ -411,6 +429,9 @@ struct UsbState {
     dtr: bool,
     line_coding: [u8; 7],
     last_iso_ok: Instant,
+    /// Text of the log is out of the queue, but not yet on its way.
+    text_waits: bool,
+    text_sent: bool,
 }
 
 impl UsbState {
@@ -423,6 +444,8 @@ impl UsbState {
             dtr: false,
             line_coding: [baud[0], baud[1], baud[2], baud[3], 0, 0, 8],
             last_iso_ok: Instant::now(),
+            text_waits: false,
+            text_sent: false,
         }
     }
 
@@ -661,6 +684,234 @@ async fn run_control_pipe<'d, C: embassy_usb_driver::ControlPipe>(
     }
 }
 
+/// Fast way out for large data on the serial port's IN endpoint.
+///
+/// The driver sends one packet of 64 bytes at a time, and the next one only
+/// when it is polled again: about 100 KB/s while the panel is being drawn.
+/// Here a whole chunk is announced to the hardware at once and its data
+/// follow as the FIFO has room, which is made larger for that. The driver
+/// waits while such a transfer is running, and the other way round.
+mod bulk {
+    use super::EP_CDC_IN;
+    use x68k_frontend::capture::Chunks;
+
+    const OTG: usize = 0x6008_0000;
+    const N: usize = (EP_CDC_IN & 0x0F) as usize;
+    const GRSTCTL: usize = OTG + 0x010;
+    const GINTSTS: usize = OTG + 0x014;
+    const GHWCFG3: usize = OTG + 0x04C;
+    const GDFIFOCFG: usize = OTG + 0x05C;
+    const DIEPTXF1: usize = OTG + 0x104;
+    const DIEPCTL: usize = OTG + 0x900 + 0x20 * N;
+    const DIEPINT: usize = OTG + 0x908 + 0x20 * N;
+    const DIEPTSIZ: usize = OTG + 0x910 + 0x20 * N;
+    const DTXFSTS: usize = OTG + 0x918 + 0x20 * N;
+    const DOEPCTL: usize = OTG + 0xB00 + 0x20 * N;
+    const DOEPTSIZ: usize = OTG + 0xB10 + 0x20 * N;
+    const FIFO: usize = OTG + 0x1000 * (N + 1);
+    const EPENA: u32 = 1 << 31;
+    const EPDIS: u32 = 1 << 30;
+    const SNAK: u32 = 1 << 27;
+    const CNAK: u32 = 1 << 26;
+    const INEPNE: u32 = 1 << 6;
+    const EPDISD: u32 = 1 << 1;
+    const TXFFLSH: u32 = 1 << 5;
+    const NAKSTS: u32 = 1 << 17;
+    const USBAEP: u32 = 1 << 15;
+    const FIFO_WORDS: u32 = 200;
+    const PACKET: usize = 64;
+
+    fn get(a: usize) -> u32 {
+        unsafe { (a as *const u32).read_volatile() }
+    }
+    fn set(a: usize, v: u32) {
+        unsafe { (a as *mut u32).write_volatile(v) }
+    }
+
+    /// Right after a bus reset (nothing is in the FIFOs): give the endpoint's
+    /// FIFO the memory that the driver leaves unused, by moving the FIFO behind
+    /// it (EP3, sound) to the end.
+    ///
+    /// The end is not the end of the memory (256 words): the controller says
+    /// in GHWCFG3 that 200 words are for the FIFOs, and in GDFIFOCFG that its
+    /// own data begins there.
+    pub fn enlarge_fifo() {
+        let own = get(DIEPTXF1 + 4 * (N - 1));
+        let next = get(DIEPTXF1 + 4 * N);
+        let (start, depth) = (own & 0xFFFF, own >> 16);
+        let (next_start, next_depth) = (next & 0xFFFF, next >> 16);
+        let limit = match get(GDFIFOCFG) >> 16 {
+            0 => FIFO_WORDS,
+            info => info.min(FIFO_WORDS),
+        };
+        if start + depth == next_start && next_start + next_depth < limit {
+            let moved = limit - next_depth;
+            set(DIEPTXF1 + 4 * N, next_depth << 16 | moved);
+            set(DIEPTXF1 + 4 * (N - 1), (moved - start) << 16 | start);
+            // The pointers move to the new places with a flush (0x10: all).
+            set(GRSTCTL, 0x10 << 6 | TXFFLSH);
+            while get(GRSTCTL) & TXFFLSH != 0 {}
+        }
+    }
+
+    /// What to know when the port stops working: how the FIFOs are laid out,
+    /// and the registers of the endpoint, both ways.
+    pub fn state() -> [u32; 8] {
+        [
+            get(GHWCFG3) >> 16,
+            get(GDFIFOCFG) >> 16,
+            get(DIEPTXF1 + 4 * (N - 1)),
+            get(DIEPCTL),
+            get(DIEPTSIZ),
+            get(DOEPCTL),
+            get(DOEPTSIZ),
+            get(GINTSTS),
+        ]
+    }
+
+    const ONE_PACKET: u32 = 1 << 19 | PACKET as u32;
+
+    /// The endpoint for what the computer sends has to wait for one packet
+    /// whenever the driver has fetched the one before. Is it not doing so?
+    ///
+    /// On the board this is so after every packet: the driver does not set
+    /// EPENA again. (Packets seem to arrive nevertheless.)
+    pub fn out_is_shut() -> bool {
+        let ctl = get(DOEPCTL);
+        ctl & USBAEP != 0 && (ctl & (EPENA | NAKSTS) != EPENA || get(DOEPTSIZ) & 0x1FFF_FFFF != ONE_PACKET)
+    }
+
+    /// Make it wait again.
+    pub fn open_out() {
+        esp_hal::xtensa_lx::interrupt::free(|| {
+            set(DOEPTSIZ, ONE_PACKET);
+            set(DOEPCTL, get(DOEPCTL) | CNAK | EPENA);
+        });
+    }
+
+    /// Is something announced that the computer has not fetched completely?
+    pub fn in_transfer() -> bool {
+        get(DIEPCTL) & EPENA != 0
+    }
+
+    /// Bytes of the announced chunk that are not in the FIFO yet.
+    #[derive(Default)]
+    pub struct Sender {
+        left: usize,
+    }
+
+    impl Sender {
+        pub fn reset(&mut self) {
+            self.left = 0;
+        }
+
+        /// In the middle of a chunk?
+        pub fn busy(&self) -> bool {
+            self.left > 0
+        }
+
+        /// Give up a transfer that the computer does not fetch.
+        pub fn abort(&mut self) {
+            let wait = |a: usize, bit: u32| (0..10_000).any(|_| get(a) & bit != 0);
+            set(DIEPCTL, get(DIEPCTL) | SNAK);
+            wait(DIEPINT, INEPNE);
+            if get(DIEPCTL) & EPENA != 0 {
+                set(DIEPCTL, get(DIEPCTL) | SNAK | EPDIS);
+                wait(DIEPINT, EPDISD);
+                set(DIEPINT, EPDISD);
+            }
+            set(GRSTCTL, (N as u32) << 6 | TXFFLSH);
+            (0..10_000).any(|_| get(GRSTCTL) & TXFFLSH == 0);
+            self.left = 0;
+        }
+
+        /// Hand over as much as possible without waiting. Returns the number
+        /// of bytes.
+        pub fn pump(&mut self, from: &mut dyn Chunks) -> usize {
+            if self.left == 0 {
+                if in_transfer() {
+                    return 0;
+                }
+                let len = from.start();
+                if len == 0 {
+                    return 0;
+                }
+                set(DIEPTSIZ, (len.div_ceil(PACKET) as u32) << 19 | len as u32);
+                set(DIEPCTL, get(DIEPCTL) | CNAK | EPENA);
+                self.left = len;
+            }
+            let mut sent = 0;
+            let mut room = (get(DTXFSTS) & 0xFFFF) as usize;
+            while self.left > 0 {
+                let n = self.left.min(PACKET);
+                let words = n.div_ceil(4);
+                if words > room {
+                    break;
+                }
+                let mut packet = [0u32; PACKET / 4];
+                let bytes = unsafe { core::slice::from_raw_parts_mut(packet.as_mut_ptr() as *mut u8, n) };
+                from.take(bytes);
+                // The interrupt handler reads the receive FIFO; that must not
+                // happen in between.
+                esp_hal::xtensa_lx::interrupt::free(|| packet[..words].iter().for_each(|&w| set(FIFO, w)));
+                room -= words;
+                self.left -= n;
+                sent += n;
+            }
+            sent
+        }
+    }
+}
+
+/// The driver's interrupt handler (embassy-usb-synopsys-otg 0.4.0) looks at
+/// the flag "end of the periodic part of the frame" at every interrupt but
+/// never clears it. Once it is set, each interrupt that comes while a packet
+/// of sound waits takes that packet back, and waits without a limit for the
+/// controller to confirm this. Should the computer fetch the packet in that
+/// very moment, the confirmation never comes and the core hangs. A packet
+/// that missed its frame goes out two frames later anyway, so: clear the flag
+/// before the driver sees it.
+mod guard {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use esp_hal::interrupt::{bind_handler, Priority};
+    use esp_hal::peripherals::Interrupt;
+
+    const GINTSTS: *mut u32 = 0x6008_0014 as *mut u32;
+    const EOPF: u32 = 1 << 15;
+    static DRIVER: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" {
+        /// The table of handlers, in RAM (one address each).
+        static __INTERRUPTS: [usize; 1];
+    }
+
+    #[esp_hal::handler(priority = Priority::max())]
+    fn usb_interrupt() {
+        // Writing 1 clears a flag, 0 leaves the others alone.
+        unsafe { GINTSTS.write_volatile(EOPF) };
+        let driver = DRIVER.load(Ordering::Relaxed);
+        if driver != 0 {
+            unsafe { core::mem::transmute::<usize, extern "C" fn()>(driver)() }
+        }
+    }
+
+    /// Put `usb_interrupt` in front of the driver's handler, which has to be
+    /// bound already, on this core.
+    pub fn install() {
+        // `esp_hal::interrupt::bound_handler` is no help: the compiler takes
+        // the table for constant, and it returns the default handler (which
+        // panics) whatever has been bound.
+        let entry = unsafe { (&raw const __INTERRUPTS as *const usize).add(Interrupt::USB as usize) };
+        DRIVER.store(unsafe { entry.read_volatile() }, Ordering::Relaxed);
+        bind_handler(Interrupt::USB, usb_interrupt);
+    }
+}
+
+/// See `bulk::state`.
+pub fn port_state() -> [u32; 8] {
+    bulk::state()
+}
+
 struct PhantomEp;
 
 async fn run_cdc_out<E: embassy_usb_driver::EndpointOut>(mut ep: E) {
@@ -668,6 +919,7 @@ async fn run_cdc_out<E: embassy_usb_driver::EndpointOut>(mut ep: E) {
     loop {
         ep.wait_enabled().await;
         while let Ok(n) = ep.read(&mut buf).await {
+            USB_OUT_PACKETS.fetch_add(1, Ordering::Relaxed);
             if n > 0 {
                 cdc_rx_push(&buf[..n]);
             }
@@ -709,7 +961,13 @@ async fn run_cdc_in<E: embassy_usb_driver::EndpointIn>(mut ep: E, state: Rc<RefC
                 .await;
                 continue;
             }
-            if ep.write(&buf[..n]).await.is_err() {
+            state.borrow_mut().text_waits = true;
+            let sent = ep.write(&buf[..n]).await;
+            {
+                let mut st = state.borrow_mut();
+                (st.text_waits, st.text_sent) = (false, true);
+            }
+            if sent.is_err() {
                 // Re-queue dropped chunk? Better to drop cleanly on disconnect.
                 break;
             }
@@ -768,6 +1026,21 @@ pub struct UsbComposite {
     cdc_in_fut: Pin<Box<dyn Future<Output = ()>>>,
     iso_in_fut: Pin<Box<dyn Future<Output = ()>>>,
     _ep_cdc_int_keep: Cell<u8>,
+    bulk: bulk::Sender,
+    /// The last transfer was a chunk: the log may go next.
+    text_turn: bool,
+    /// A bus reset may have cut a chunk off.
+    cut_off: bool,
+    /// When the chunk being sent last got on.
+    progress: Instant,
+    /// Chunks given up because the computer did not fetch them.
+    pub stuck: u16,
+    /// Since when the endpoint for data from the computer does not wait for
+    /// any.
+    out_shut: Option<Instant>,
+    guarded: bool,
+    /// Cycle counter at the last `poll`.
+    last_poll: u32,
 }
 
 impl UsbComposite {
@@ -802,7 +1075,51 @@ impl UsbComposite {
             cdc_in_fut: Box::pin(run_cdc_in(ep_cdc_in, state.clone())),
             iso_in_fut: Box::pin(run_audio_iso_in(ep_audio_in, state, pcm)),
             _ep_cdc_int_keep: Cell::new(0),
+            bulk: bulk::Sender::default(),
+            text_turn: false,
+            cut_off: false,
+            progress: Instant::now(),
+            stuck: 0,
+            out_shut: None,
+            guarded: false,
+            last_poll: esp_hal::xtensa_lx::timer::get_cycle_count(),
         }
+    }
+
+    /// Was a chunk cut off since the last call (bus reset, or given up)? What
+    /// was being sent has to be thrown away then.
+    pub fn take_cut_off(&mut self) -> bool {
+        core::mem::take(&mut self.cut_off)
+    }
+
+    /// Has a program on the computer opened the serial port?
+    pub fn port_open(&self) -> bool {
+        let st = self.state.borrow();
+        st.configured != 0 && st.dtr
+    }
+
+    /// Is a chunk partly sent? Then `send_chunks` needs the same source.
+    pub fn in_chunk(&self) -> bool {
+        self.bulk.busy()
+    }
+
+    /// Send chunks on the serial port, between the text of the log, as far as
+    /// that is possible without waiting. Returns the number of bytes.
+    pub fn send_chunks(&mut self, from: &mut dyn Chunks) -> usize {
+        if !self.port_open() {
+            return 0;
+        }
+        let text = self.text_turn && (self.state.borrow().text_waits || !cdc_tx_is_empty());
+        let n = if text && !self.bulk.busy() { 0 } else { self.bulk.pump(from) };
+        self.text_turn |= n > 0;
+        if n > 0 || !(self.bulk.busy() || bulk::in_transfer()) {
+            self.progress = Instant::now();
+        } else if self.progress.elapsed() > Duration::from_millis(1500) {
+            self.bulk.abort();
+            self.cut_off = true;
+            self.stuck = self.stuck.wrapping_add(1);
+        }
+        n
     }
 
     pub fn pcm_len_frames(&self) -> usize {
@@ -813,6 +1130,10 @@ impl UsbComposite {
         self.pcm.borrow().free_frames()
     }
 
+    pub fn skip_pcm(&self, frames: usize) {
+        self.pcm.borrow_mut().skip(frames);
+    }
+
     pub fn push_pcm(&self, samples: &[i16]) {
         self.pcm.borrow_mut().push_interleaved(samples);
     }
@@ -821,8 +1142,26 @@ impl UsbComposite {
         self.pcm.borrow_mut().clear();
     }
 
+    /// Open the endpoint again if it stays shut for more than a moment.
+    fn watch_out(&mut self) {
+        if !bulk::out_is_shut() {
+            self.out_shut = None;
+        } else if self.out_shut.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(20) {
+            self.out_shut = None;
+            bulk::open_out();
+            USB_OUT_REPAIRS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Perform one non-blocking poll of the bus, control pipe, CDC, and UAC1 ISO IN.
     pub fn poll(&mut self) {
+        let now = esp_hal::xtensa_lx::timer::get_cycle_count();
+        let gap = now.wrapping_sub(self.last_poll);
+        self.last_poll = now;
+        if gap > LONG_GAP {
+            USB_LONG_GAPS.fetch_add(1, Ordering::Relaxed);
+        }
+        USB_LONGEST_GAP.fetch_max(gap, Ordering::Relaxed);
         let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
 
@@ -835,6 +1174,11 @@ impl UsbComposite {
                 Poll::Pending => None,
             }
         };
+        if !self.guarded {
+            // The first call has bound the driver's interrupt handler.
+            self.guarded = true;
+            guard::install();
+        }
         if let Some(Event::Reset) = ev {
             {
                 let mut st = self.state.borrow_mut();
@@ -843,6 +1187,9 @@ impl UsbComposite {
                 st.dtr = false;
             }
             USB_AUDIO_STREAMING.store(false, Ordering::Release);
+            self.bulk.reset();
+            self.cut_off = true;
+            bulk::enlarge_fifo();
             let mut b = self.bus.borrow_mut();
             b.endpoint_set_enabled(EndpointAddress::from(EP_CDC_INT), false);
             b.endpoint_set_enabled(EndpointAddress::from(EP_CDC_OUT), false);
@@ -854,7 +1201,11 @@ impl UsbComposite {
         // Poll control, CDC, and audio futures.
         let _ = self.ctrl_fut.as_mut().poll(&mut cx);
         let _ = self.cdc_out_fut.as_mut().poll(&mut cx);
+        self.watch_out();
         let _ = self.cdc_in_fut.as_mut().poll(&mut cx);
+        if core::mem::take(&mut self.state.borrow_mut().text_sent) {
+            self.text_turn = false;
+        }
         let _ = self.iso_in_fut.as_mut().poll(&mut cx);
 
         // ISO IN self-healing watchdog: if streaming stalls for > 20 ms

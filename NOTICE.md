@@ -8,11 +8,13 @@ Copyright (c) 2026 haruka_apps
 - `firmware/esp32s3/patches/xtensa-lx-rt/`: `xtensa-lx-rt 0.23.0`（`MIT OR Apache-2.0`、esp-rs）に修正を加えたコピー（下の「ビルド時に取得するもの」を参照）。
 - `firmware/esp32s3/build.rs`: esp-generate のテンプレートが生成したもの（esp-generate は `MIT OR Apache-2.0`）。
 
+`web/pad.html` には、`crates/x68k-view` を WebAssembly に翻訳したものを埋め込んであります（`tools/make_view.py`）。本プロジェクトのプログラムのほかに、Rust の標準ライブラリ（core、alloc、compiler-builtins。`MIT OR Apache-2.0`、The Rust Project Developers）の一部が入っています。
+
 `firmware/esp32s3/src/messages.rs` の字の絵は、`tools/make_messages.py` で東雲フォント（パブリックドメイン）から作ったものです。
 
 ## X68000 の ROM・OS について
 
-**このリポジトリには X68000 の ROM も OS も含みません。ディスクイメージも、このプロジェクトで作った `games/penguin-strike/PENGUIN.XDF` と `games/bg-test/BGTEST.XDF`（中身はそれぞれのプログラムだけ、MIT）を除いて含みません。** ROM・OS は使う人が自分で用意して `roms/` に置きます（`roms/` は `.gitignore` で除外しています）。
+**このリポジトリには X68000 の ROM も OS も含みません。ディスクイメージも、このプロジェクトで作った `games/penguin-strike/PENGUIN.XDF`、`games/bg-test/BGTEST.XDF`、`games/deeper/DEEPER.XDF`（中身はそれぞれのプログラムだけ、MIT）を除いて含みません。** ROM・OS は使う人が自分で用意して `roms/` に置きます（`roms/` は `.gitignore` で除外しています）。
 
 | ファイル | 内容 | 入手 |
 |---|---|---|
@@ -46,9 +48,9 @@ Copyright (c) 2026 haruka_apps
 - 権利表記: プログラム・グラフィック ©1995 1998 FAMIBE NO YOSSHIN、サウンド ©1995 1998 LOSER KASHIWAGI。
 - 公式ページには再配布の条件が書かれていない。そのため本プロジェクトでは再配布せず、使う人がそれぞれ公式ページから入手する形にしています。
 
-### 自作ゲーム『PENGUIN STRIKE』と確認用ディスク『BG TEST』について
+### 自作ゲーム『PENGUIN STRIKE』『奥へ、もっと奥へ（DEEPER）』と確認用ディスク『BG TEST』について
 
-`games/penguin-strike/` と `games/bg-test/` のプログラム・絵・曲・効果音・ディスクイメージ（`PENGUIN.XDF`、`BGTEST.XDF`）は、すべてこのプロジェクトで作ったもので、MIT ライセンスです。IPL-ROM の中身は解析しておらず、公開されている IOCS の呼び出し方だけを使っています。IOCS コールの番号は PROJECT C Library の `iocs.h`（パブリックドメイン）を参照しました。書き込み用イメージ `penguin_fs.img`・`bgtest_fs.img` は IPL-ROM を含むため除外しています。
+`games/penguin-strike/`、`games/deeper/`、`games/bg-test/` のプログラム・絵・曲・効果音・ディスクイメージ（`PENGUIN.XDF`、`DEEPER.XDF`、`BGTEST.XDF`）は、このプロジェクトで作ったもので、MIT ライセンスです。例外は DEEPER の題名の日本語 6 文字で、東雲フォント（パブリックドメイン）の字形を使っています。IPL-ROM の中身は解析しておらず、公開されている IOCS の呼び出し方だけを使っています。IOCS コールの番号は PROJECT C Library の `iocs.h`（パブリックドメイン）を参照しました。書き込み用イメージ `penguin_fs.img`・`bgtest_fs.img` は IPL-ROM を含むため除外しています。
 
 ### CGROM について
 

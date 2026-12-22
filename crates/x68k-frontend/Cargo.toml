@@ -9,3 +9,6 @@ authors.workspace = true
 [dependencies]
 x68k-core = { path = "../x68k-core" }
 flashfs = { path = "../flashfs" }
+
+[dev-dependencies]
+m68k = { path = "../m68k" }

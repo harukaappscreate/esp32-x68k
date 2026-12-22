@@ -298,11 +298,14 @@ pub struct Sprite {
     pub ctrl: [u16; 9],
     /// $EB8000-$EBFFFF: PCG and BG name tables.
     pub pcg: Vec<u8>,
+    /// Which blocks of 256 bytes of `pcg` have been written to (1), as
+    /// `bus::Written`.
+    pub pcg_written: [u8; 128],
 }
 
 impl Sprite {
     pub fn new() -> Self {
-        Sprite { regs: vec![0; 0x400], ctrl: [0; 9], pcg: vec![0; 0x8000] }
+        Sprite { regs: vec![0; 0x400], ctrl: [0; 9], pcg: vec![0; 0x8000], pcg_written: [1; 128] }
     }
     #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
     pub fn read_word(&self, off: u32) -> u16 {
@@ -337,6 +340,7 @@ impl Sprite {
             0x0800..=0x0811 => m(&mut self.ctrl[((off - 0x800) >> 1) as usize]),
             0x8000..=0xFFFF => {
                 let a = (off - 0x8000) as usize;
+                self.pcg_written[(a >> 8) & 127] = 1;
                 if mask & 0xFF00 != 0 {
                     self.pcg[a] = (v >> 8) as u8;
                 }

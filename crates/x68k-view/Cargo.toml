@@ -1,0 +1,15 @@
+[package]
+name = "x68k-view"
+description = "Draws the X68000's screen in the browser page (WebAssembly)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+x68k-frontend = { path = "../x68k-frontend" }

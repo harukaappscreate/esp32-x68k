@@ -33,7 +33,7 @@ static LOG_SIN_TABLE: [u16; 256] = [
 ];
 
 #[cfg_attr(target_arch = "xtensa", link_section = ".data")]
-static EXP_TABLE: [u16; 256] = [
+static EXP4_TABLE: [u16; 256] = times_4([
     2042, 2037, 2031, 2026, 2020, 2015, 2010, 2004, 1999, 1993, 1988, 1983, 1977, 1972, 1966, 1961,
     1956, 1951, 1945, 1940, 1935, 1930, 1924, 1919, 1914, 1909, 1904, 1898, 1893, 1888, 1883, 1878,
     1873, 1868, 1863, 1858, 1853, 1848, 1843, 1838, 1833, 1828, 1823, 1818, 1813, 1808, 1803, 1798,
@@ -50,7 +50,16 @@ static EXP_TABLE: [u16; 256] = [
     1163, 1160, 1157, 1154, 1150, 1147, 1144, 1141, 1138, 1135, 1132, 1129, 1126, 1123, 1120, 1117,
     1114, 1111, 1108, 1105, 1102, 1099, 1096, 1093, 1090, 1087, 1084, 1081, 1078, 1075, 1072, 1069,
     1066, 1064, 1061, 1058, 1055, 1052, 1049, 1046, 1044, 1041, 1038, 1035, 1032, 1030, 1027, 1024,
-];
+]);
+
+const fn times_4(mut t: [u16; 256]) -> [u16; 256] {
+    let mut i = 0;
+    while i < 256 {
+        t[i] <<= 2;
+        i += 1;
+    }
+    t
+}
 
 const KC_KF_STEP_OCT7: [u32; 768] = [
     41573, 41610, 41648, 41685, 41723, 41761, 41798, 41836, 41874, 41912, 41950, 41987,
@@ -258,26 +267,30 @@ impl Operator {
         ((base as usize) * 2 + ksr).min(63)
     }
 
+    /// How fast the envelope moves now; 0: not at all.
     #[inline]
-    fn step_eg(&mut self, eg_cnt: u32) -> bool {
-        let rate = match self.eg_state {
-            EgState::Off => return false,
+    fn rate(&self) -> usize {
+        match self.eg_state {
+            EgState::Off => 0,
             EgState::Attack => self.eff_rate(self.ar),
             EgState::Decay => self.eff_rate(self.d1r),
             EgState::Sustain => self.eff_rate(self.d2r),
             EgState::Release => self.eff_rate((self.rr << 1) | 1),
-        };
-        if rate == 0 {
-            return true;
         }
+    }
+
+    /// One tick of the envelope generator.
+    #[inline]
+    fn step_eg(&mut self, eg_cnt: u32) {
+        let rate = self.rate();
         let shift = EG_RATE_SHIFT[rate];
         if (eg_cnt & ((1u32 << shift) - 1)) != 0 {
-            return true;
+            return;
         }
         let sel = ((eg_cnt >> shift) & 7) as usize;
         let inc = EG_INC[EG_RATE_SELECT[rate] as usize][sel] as u32;
         if inc == 0 {
-            return true;
+            return;
         }
         match self.eg_state {
             EgState::Attack => {
@@ -300,44 +313,16 @@ impl Operator {
                 }
                 if self.eg_level >= ENV_MAX {
                     self.eg_state = EgState::Off;
-                    return false;
                 }
             }
             EgState::Sustain | EgState::Release => {
                 self.eg_level = (self.eg_level + inc).min(ENV_MAX);
                 if self.eg_level >= ENV_MAX {
                     self.eg_state = EgState::Off;
-                    return false;
                 }
             }
-            EgState::Off => return false,
+            EgState::Off => {}
         }
-        true
-    }
-
-    #[inline(always)]
-    fn output(&self, mod_in: i32, am_att: u32) -> i32 {
-        let env = self.eg_level + self.tl + am_att;
-        if env >= ENV_OFF_THRESH {
-            return 0;
-        }
-        // Phase accumulator has 20 bits; top 10 bits index one full sine wave.
-        let p = ((self.phase >> 10) as i32).wrapping_add(mod_in >> 1) as u32 & 0x3FF;
-        let idx = (p & 0xFF) as usize;
-        let lut_i = if p & 0x100 != 0 { 255 - idx } else { idx };
-        let att = (LOG_SIN_TABLE[lut_i] as u32) + (env << 2);
-        let lin = att_to_linear(att);
-        if p & 0x200 != 0 { -lin } else { lin }
-    }
-
-    #[inline(always)]
-    fn noise_output(&self, lfsr_bit: bool, am_att: u32) -> i32 {
-        let env = self.eg_level + self.tl + am_att;
-        if env >= ENV_OFF_THRESH {
-            return 0;
-        }
-        let lin = att_to_linear(env << 2);
-        if lfsr_bit { lin } else { -lin }
     }
 }
 
@@ -347,8 +332,7 @@ fn att_to_linear(att: u32) -> i32 {
     if shift >= 13 {
         return 0;
     }
-    let val = EXP_TABLE[(att & 0xFF) as usize] as i32;
-    (val << 2) >> shift
+    EXP4_TABLE[(att & 0xFF) as usize] as i32 >> shift
 }
 
 #[derive(Clone, Copy)]
@@ -363,8 +347,8 @@ struct Channel {
     pan_r: bool,
     pms: u8,
     ams: u8,
-    fb0: i32,
-    fb1: i32,
+    /// The last two samples of M1.
+    fb: (i32, i32),
     /// Bitmask of operators (0..3) whose `eg_state != EgState::Off`.
     active_mask: u8,
 }
@@ -381,8 +365,7 @@ impl Channel {
             pan_r: true,
             pms: 0,
             ams: 0,
-            fb0: 0,
-            fb1: 0,
+            fb: (0, 0),
             active_mask: 0,
         }
     }
@@ -515,8 +498,7 @@ impl OpmSynth {
                             op.eg_state = EgState::Decay;
                         }
                         if s == 0 {
-                            ch.fb0 = 0;
-                            ch.fb1 = 0;
+                            ch.fb = (0, 0);
                         }
                     } else if !on && op.key_on {
                         op.key_on = false;
@@ -608,9 +590,9 @@ impl OpmSynth {
         }
     }
 
+    /// One tick of the chip's own clock. `true`: the envelopes move.
     #[inline]
-    #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
-    fn tick_native(&mut self) {
+    fn tick_native(&mut self) -> bool {
         // LFO update (approximate YM2151 LFRQ cadence; skip when both depths are 0).
         if self.lfo_amd != 0 || self.lfo_pmd != 0 {
             let lfo_step = (16u32 | ((self.lfo_freq & 0x0F) as u32)) << ((self.lfo_freq >> 4) as u32);
@@ -640,21 +622,9 @@ impl OpmSynth {
         if self.eg_div >= 3 {
             self.eg_div = 0;
             self.eg_cnt = self.eg_cnt.wrapping_add(1);
-            let eg_cnt = self.eg_cnt;
-            for ch in self.ch.iter_mut() {
-                let mut mask = ch.active_mask;
-                if mask == 0 {
-                    continue;
-                }
-                for s in 0..4 {
-                    let bit = 1u8 << s;
-                    if (mask & bit) != 0 && !ch.ops[s].step_eg(eg_cnt) {
-                        mask &= !bit;
-                    }
-                }
-                ch.active_mask = mask;
-            }
+            return true;
         }
+        false
     }
 
     #[inline]
@@ -677,142 +647,285 @@ impl OpmSynth {
         (am, pm)
     }
 
-    /// Generate one stereo sample `(left, right)` at `self.sample_rate`.
+    /// Generate `l.len()` samples for the left and the right side, at most
+    /// `BLOCK`. No register changes meanwhile, so that every operator can do
+    /// all of them in one go: that needs far fewer instructions than sample by
+    /// sample, with the same result.
     #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
-    pub fn next_sample(&mut self) -> (i32, i32) {
-        self.tick_acc += NATIVE_RATE as u32;
-        while self.tick_acc >= self.sample_rate {
-            self.tick_acc -= self.sample_rate;
-            self.tick_native();
+    pub fn run(&mut self, l: &mut [i32], r: &mut [i32]) {
+        let n = l.len().min(r.len()).min(BLOCK);
+        let mut ticks = Ticks { count: 0, first: self.eg_cnt.wrapping_add(1), at: [0; BLOCK] };
+        let mut noise = 0u32;
+        // Where the LFO takes its next value, and which one.
+        let lfo = self.lfo_amd != 0 || self.lfo_pmd != 0;
+        let mut waves = [(0u8, 0u32, 0i32); BLOCK];
+        let mut n_waves = 0;
+        let mut phase = !self.lfo_phase;
+        for i in 0..n {
+            self.tick_acc += NATIVE_RATE as u32;
+            while self.tick_acc >= self.sample_rate {
+                self.tick_acc -= self.sample_rate;
+                if self.tick_native() {
+                    ticks.at[ticks.count & (BLOCK - 1)] = i as u8;
+                    ticks.count += 1;
+                }
+            }
+            noise |= (self.noise_lfsr & 1) << i;
+            if lfo && (i == 0 || phase != self.lfo_phase) {
+                phase = self.lfo_phase;
+                let (am, pm) = self.lfo_am_pm();
+                waves[n_waves & (BLOCK - 1)] = (i as u8, am, pm);
+                n_waves += 1;
+            }
         }
-        let (lfo_am, lfo_pm) = if self.lfo_amd != 0 || self.lfo_pmd != 0 {
-            self.lfo_am_pm()
-        } else {
-            (0, 0)
-        };
-        let noise_bit = (self.noise_lfsr & 1) != 0;
-        let noise_en = self.noise_en;
-        let mut out_l: i32 = 0;
-        let mut out_r: i32 = 0;
-
+        // Both sides, only the left one, only the right one.
+        let mut mix = [[0i32; BLOCK]; 3];
         for ci in 0..8 {
             let ch = &mut self.ch[ci];
-            // Skip completely silent channels quickly.
             if ch.active_mask == 0 {
                 continue;
             }
-            if !ch.pan_l && !ch.pan_r {
-                for op in ch.ops.iter_mut() {
-                    op.phase = op.phase.wrapping_add(op.phase_inc_scaled);
-                }
+            let noise = if ci == 7 && self.noise_en { Some(noise) } else { None };
+            if n_waves == 0 || (ch.ams == 0 && ch.pms == 0) {
+                ch.run(0, n, 0, 0, &ticks, noise, &mut mix);
                 continue;
             }
-
-            let am_base = if lfo_am != 0 && ch.ams != 0 {
-                (lfo_am >> AMS_SHIFT[ch.ams as usize]) << 2
-            } else {
-                0
-            };
-            let pm_scale = if lfo_pm != 0 && ch.pms != 0 {
-                (lfo_pm * PMS_SCALE[ch.pms as usize]) >> 7
-            } else {
-                0
-            };
-
-            // Advance pre-scaled phase accumulators (no per-sample division).
-            if pm_scale == 0 {
-                for op in ch.ops.iter_mut() {
-                    op.phase = op.phase.wrapping_add(op.phase_inc_scaled);
-                }
-            } else {
-                for op in ch.ops.iter_mut() {
-                    let inc = op.phase_inc_scaled as i32;
-                    let adj = (((inc as i64) * (pm_scale as i64)) >> 10) as i32;
-                    op.phase = op.phase.wrapping_add((inc + adj).max(0) as u32);
-                }
-            }
-
-            // Logical order: M1 (slot 0) -> C1 (slot 2) -> M2 (slot 1) -> C2 (slot 3).
-            let fb = if ch.fl != 0 { (ch.fb0 + ch.fb1) >> (10 - ch.fl) } else { 0 };
-            let (am0, am1, am2, am3) = if am_base == 0 {
-                (0, 0, 0, 0)
-            } else {
-                (
-                    if ch.ops[0].ams_en { am_base } else { 0 },
-                    if ch.ops[1].ams_en { am_base } else { 0 },
-                    if ch.ops[2].ams_en { am_base } else { 0 },
-                    if ch.ops[3].ams_en { am_base } else { 0 },
-                )
-            };
-
-            let m1 = ch.ops[0].output(fb, am0);
-            ch.fb0 = ch.fb1;
-            ch.fb1 = m1;
-
-            let use_noise = ci == 7 && noise_en;
-            let eval_c2 = |op: &Operator, mod_in: i32| -> i32 {
-                if use_noise {
-                    op.noise_output(noise_bit, am3)
-                } else {
-                    op.output(mod_in, am3)
-                }
-            };
-
-            let ch_out = match ch.con {
-                0 => {
-                    let c1 = ch.ops[2].output(m1, am2);
-                    let m2 = ch.ops[1].output(c1, am1);
-                    eval_c2(&ch.ops[3], m2)
-                }
-                1 => {
-                    let c1 = ch.ops[2].output(0, am2);
-                    let m2 = ch.ops[1].output(m1 + c1, am1);
-                    eval_c2(&ch.ops[3], m2)
-                }
-                2 => {
-                    let c1 = ch.ops[2].output(0, am2);
-                    let m2 = ch.ops[1].output(c1, am1);
-                    eval_c2(&ch.ops[3], m1 + m2)
-                }
-                3 => {
-                    let c1 = ch.ops[2].output(m1, am2);
-                    let m2 = ch.ops[1].output(0, am1);
-                    eval_c2(&ch.ops[3], c1 + m2)
-                }
-                4 => {
-                    let c1 = ch.ops[2].output(m1, am2);
-                    let c2 = eval_c2(&ch.ops[3], ch.ops[1].output(0, am1));
-                    c1 + c2
-                }
-                5 => {
-                    let c1 = ch.ops[2].output(m1, am2);
-                    let m2 = ch.ops[1].output(m1, am1);
-                    let c2 = eval_c2(&ch.ops[3], m1);
-                    c1 + m2 + c2
-                }
-                6 => {
-                    let c1 = ch.ops[2].output(m1, am2);
-                    let m2 = ch.ops[1].output(0, am1);
-                    let c2 = eval_c2(&ch.ops[3], 0);
-                    c1 + m2 + c2
-                }
-                _ => {
-                    let c1 = ch.ops[2].output(0, am2);
-                    let m2 = ch.ops[1].output(0, am1);
-                    let c2 = eval_c2(&ch.ops[3], 0);
-                    m1 + c1 + m2 + c2
-                }
-            };
-
-            if ch.pan_l {
-                out_l += ch_out;
-            }
-            if ch.pan_r {
-                out_r += ch_out;
+            for w in 0..n_waves {
+                let to = if w + 1 < n_waves { waves[(w + 1) & (BLOCK - 1)].0 as usize } else { n };
+                let (from, am, pm) = waves[w & (BLOCK - 1)];
+                ch.run(from as usize, to, am, pm, &ticks, noise, &mut mix);
             }
         }
         // Scale down nicely so 8 full channels leave headroom for ADPCM.
-        (out_l >> 2, out_r >> 2)
+        let [both, left, right] = &mix;
+        for (((l, r), b), (x, y)) in l.iter_mut().zip(r.iter_mut()).zip(both).zip(left.iter().zip(right)) {
+            *l = (*b + *x) >> 2;
+            *r = (*b + *y) >> 2;
+        }
+    }
+}
+
+/// Most samples that `OpmSynth::run` makes at once.
+pub const BLOCK: usize = 32;
+type Block = [i32; BLOCK];
+
+/// The ticks of the envelope generators during a block: before which sample.
+struct Ticks {
+    count: usize,
+    /// The counter's value at the first one.
+    first: u32,
+    at: [u8; BLOCK],
+}
+
+/// One sample: `p` counts 1024 steps per turn, `base` is the attenuation
+/// without the sine.
+#[inline(always)]
+fn sine(p: u32, base: u32) -> i32 {
+    let half = 0u32.wrapping_sub((p >> 8) & 1);
+    let att = LOG_SIN_TABLE[((p ^ half) & 0xFF) as usize] as u32 + base;
+    let lin = (EXP4_TABLE[(att & 0xFF) as usize] as u32 >> ((att >> 8) & 31)) as i32;
+    let sign = 0i32.wrapping_sub(((p >> 9) & 1) as i32);
+    (lin ^ sign) - sign
+}
+
+/// Whatever is silent gets an attenuation that shifts everything away,
+/// whatever the sine adds.
+#[inline(always)]
+fn base_of(env: u32) -> u32 {
+    if env >= ENV_OFF_THRESH {
+        SILENT
+    } else {
+        env << 2
+    }
+}
+const SILENT: u32 = 16 << 8;
+
+/// An operator that nothing bends. All of these return the phase at the end.
+#[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
+#[inline(never)]
+fn wave_plain(mut phase: u32, inc: u32, base: u32, out: &mut [i32]) -> u32 {
+    for d in out.iter_mut() {
+        phase = phase.wrapping_add(inc);
+        *d += sine(phase >> 10, base);
+    }
+    phase
+}
+
+/// `mods` bends the phase.
+#[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
+#[inline(never)]
+fn wave_bent(mut phase: u32, inc: u32, base: u32, mods: &[i32], out: &mut [i32]) -> u32 {
+    for (d, m) in out.iter_mut().zip(mods) {
+        phase = phase.wrapping_add(inc);
+        *d += sine((phase >> 10).wrapping_add((*m >> 1) as u32), base);
+    }
+    phase
+}
+
+/// Its own last two samples do.
+#[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
+#[inline(never)]
+fn wave_feedback(mut phase: u32, inc: u32, base: u32, shift: u32, fb: &mut (i32, i32), out: &mut [i32]) -> u32 {
+    let (mut a, mut b) = *fb;
+    for d in out.iter_mut() {
+        phase = phase.wrapping_add(inc);
+        let v = sine((phase >> 10).wrapping_add(((a + b) >> shift) as u32), base);
+        a = b;
+        b = v;
+        *d += v;
+    }
+    *fb = (a, b);
+    phase
+}
+
+/// What bends the phase of an operator.
+enum By<'a> {
+    Nothing,
+    Other(&'a Block),
+    /// Itself: how far the sum of its last two samples is shifted.
+    Own(u32, &'a mut (i32, i32)),
+    /// Noise instead of a sine: one bit per sample.
+    Noise(u32),
+}
+
+/// What all operators of a channel have in common.
+#[derive(Clone, Copy)]
+struct Span<'a> {
+    from: usize,
+    to: usize,
+    am: u32,
+    pm: i32,
+    ticks: &'a Ticks,
+}
+
+impl Operator {
+    /// Add the samples `from..to` of a block to `out`.
+    #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
+    #[inline(never)]
+    fn run(&mut self, s: &Span, mut by: By, out: &mut Block) {
+        let am = if self.ams_en { s.am } else { 0 };
+        let mut inc = self.phase_inc_scaled;
+        if s.pm != 0 {
+            let i = inc as i32;
+            inc = (i + (((i as i64) * (s.pm as i64)) >> 10) as i32).max(0) as u32;
+        }
+        let ticks = s.ticks;
+        let to = s.to.min(BLOCK);
+        let mut i = s.from.min(to);
+        let mut tick = 0;
+        while tick < ticks.count && (ticks.at[tick & (BLOCK - 1)] as usize) < i {
+            tick += 1;
+        }
+        loop {
+            // Up to the next tick at which this envelope moves.
+            let rate = self.rate();
+            let mut until = to;
+            if rate == 0 {
+                tick = ticks.count;
+            } else {
+                let low = (1u32 << EG_RATE_SHIFT[rate & 63]) - 1;
+                let count = ticks.first.wrapping_add(tick as u32);
+                tick += (count.wrapping_neg() & low) as usize;
+                if tick < ticks.count {
+                    until = (ticks.at[tick & (BLOCK - 1)] as usize).min(to);
+                }
+            }
+            if until > i {
+                let base = base_of(self.eg_level + self.tl + am);
+                let out = &mut out[i..until];
+                let p = self.phase;
+                self.phase = match &mut by {
+                    By::Own(shift, fb) => wave_feedback(p, inc, base, *shift, fb, out),
+                    // Nothing to hear.
+                    _ if base == SILENT => p.wrapping_add(inc.wrapping_mul((until - i) as u32)),
+                    By::Nothing => wave_plain(p, inc, base, out),
+                    By::Other(m) => wave_bent(p, inc, base, &m[i..until], out),
+                    By::Noise(bits) => {
+                        let v = att_to_linear(base);
+                        for (k, d) in out.iter_mut().enumerate() {
+                            *d += if *bits >> (i + k) & 1 != 0 { v } else { -v };
+                        }
+                        p.wrapping_add(inc.wrapping_mul((until - i) as u32))
+                    }
+                };
+                i = until;
+            }
+            if i >= to {
+                break;
+            }
+            self.step_eg(ticks.first.wrapping_add(tick as u32));
+            tick += 1;
+        }
+    }
+}
+
+impl Channel {
+    /// Add the samples `from..to` of a block to `mix`.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".rwtext")]
+    #[inline(never)]
+    fn run(&mut self, from: usize, to: usize, am: u32, pm: i32, ticks: &Ticks, noise: Option<u32>, mix: &mut [Block; 3]) {
+        let am = if self.ams != 0 { (am >> AMS_SHIFT[self.ams as usize & 3]) << 2 } else { 0 };
+        let pm = if self.pms != 0 { (pm * PMS_SCALE[self.pms as usize & 7]) >> 7 } else { 0 };
+        let s = &Span { from, to, am, pm, ticks };
+        let mut unheard = [0i32; BLOCK];
+        let out = match (self.pan_l, self.pan_r) {
+            (true, true) => &mut mix[0],
+            (true, false) => &mut mix[1],
+            (false, true) => &mut mix[2],
+            _ => &mut unheard,
+        };
+        // Logical order: M1 (slot 0) -> C1 (slot 2) -> M2 (slot 1) -> C2 (slot 3).
+        let (mut a, mut b, mut c) = ([0i32; BLOCK], [0i32; BLOCK], [0i32; BLOCK]);
+        let [m1, m2, c1, c2] = &mut self.ops;
+        let con = self.con;
+        // One shift more: a modulator counts half.
+        let own = if self.fl != 0 { By::Own(11 - self.fl as u32, &mut self.fb) } else { By::Nothing };
+        m1.run(s, own, &mut a);
+        // Everything below adds up: M1 goes into what it is mixed with first.
+        match con {
+            1 => b = a,
+            2 => c = a,
+            7 => {
+                for (x, y) in out[from..to].iter_mut().zip(&a[from..to]) {
+                    *x += *y;
+                }
+            }
+            _ => {}
+        }
+        let by_m1 = matches!(con, 0 | 3 | 4 | 5 | 6);
+        let by = if by_m1 { By::Other(&a) } else { By::Nothing };
+        match con {
+            0..=2 => {
+                c1.run(s, by, &mut b);
+                m2.run(s, By::Other(&b), &mut c);
+            }
+            3 => {
+                c1.run(s, by, &mut c);
+                m2.run(s, By::Nothing, &mut c);
+            }
+            4 => {
+                c1.run(s, by, out);
+                m2.run(s, By::Nothing, &mut c);
+            }
+            _ => {
+                c1.run(s, by, out);
+                m2.run(s, if con == 5 { By::Other(&a) } else { By::Nothing }, out);
+            }
+        }
+        let by = match (noise, con) {
+            (Some(bits), _) => By::Noise(bits),
+            (_, 0..=4) => By::Other(&c),
+            (_, 5) => By::Other(&a),
+            _ => By::Nothing,
+        };
+        c2.run(s, by, out);
+        self.active_mask = 0;
+        for (k, op) in self.ops.iter().enumerate() {
+            if op.eg_state != EgState::Off {
+                self.active_mask |= 1 << k;
+            }
+        }
     }
 }
 

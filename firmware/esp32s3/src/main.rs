@@ -25,6 +25,7 @@ mod display;
 mod drive;
 mod messages;
 mod storage;
+mod trace;
 mod usb_composite;
 
 use alloc::boxed::Box;
@@ -54,8 +55,11 @@ use log::{debug, error, info};
 use x68k_core::audio::AudioMixer;
 use x68k_core::disk::Floppy;
 use x68k_core::{render, render::VideoState, Config, DateTime, Machine};
+use x68k_frontend::capture::{Pipe, PipeEnd, Sound};
+use x68k_frontend::scene::{self, SceneSender};
 use x68k_frontend::floppies;
 use x68k_frontend::scale::View;
+use x68k_frontend::steady::Steady;
 use x68k_frontend::terminal::{self, Command, Terminal};
 
 esp_bootloader_esp_idf::esp_app_desc!();
@@ -65,6 +69,9 @@ const LCD_MHZ: u32 = 40;
 /// Without joystick packets for this long, all buttons are released. The
 /// page repeats its state about every 100 ms.
 const JOY_TIMEOUT_MS: u64 = 500;
+/// The moving picture for the computer stops when it has not asked for so
+/// long; the page repeats its wish every second.
+const VIDEO_TIMEOUT_MS: u64 = 3000;
 /// BOOT held for this long while the X68000 runs: USB drive mode.
 const BOOT_HOLD_MS: u64 = 1000;
 /// Target period between screen update starts (25 ms = 40 fps ceiling).
@@ -91,6 +98,12 @@ enum Step {
     IplRom,
     Machine,
     Floppy,
+}
+
+/// Note down a step of the start-up, see `trace`.
+fn reached(lcd: &mut Lcd<'_>, n: u32) {
+    trace::step(n);
+    trace::show(lcd, 16 + 3 * 44, 176, n, 0xFFE0, BLUE);
 }
 
 fn mark(lcd: &mut Lcd<'_>, step: Step, colour: u16) {
@@ -191,6 +204,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     let delay = Delay::new();
     let mut line = Line { buf: [0; LINE_CAP], len: 0 };
     let _ = write!(line, "\r\n*** PANIC: {}\r\n", info);
+    trace::panicked(esp_hal::system::Cpu::current() as u32, info.location().map_or(0, |l| l.line()));
     loop {
         console_write(&line.buf[..line.len]);
         dump_boot_log();
@@ -321,6 +335,7 @@ struct ProfState {
     start_opm_keyons: u64,
     start_adpcm_bytes: u64,
     start_audio_samples: u32,
+    start_iso_packets: u32,
     run_us: u64,
     audio_us: u64,
     draw_us: u64,
@@ -361,6 +376,8 @@ static AUDIO_HANDOFF_READY: AtomicBool = AtomicBool::new(false);
 static CORE1_AUDIO_SAMPLES: AtomicU32 = AtomicU32::new(0);
 static CORE1_AUDIO_PEAK: AtomicI32 = AtomicI32::new(0);
 static CORE1_AUDIO_SKIPS: AtomicU32 = AtomicU32::new(0);
+/// Samples that only hold the last notes, because the X68000 was too slow.
+static CORE1_AUDIO_HELD: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone)]
 struct DisplayPacket {
@@ -380,16 +397,49 @@ impl DisplayPacket {
 }
 
 static DISPLAY_PKT: Mutex<RefCell<Option<DisplayPacket>>> = Mutex::new(RefCell::new(None));
+/// The moving picture for the computer (see `x68k_frontend::scene`): core 0
+/// packs what has changed, core 1 sends it.
+static VIDEO_BYTES: AtomicU32 = AtomicU32::new(0);
+static VIDEO_STUCK: AtomicU32 = AtomicU32::new(0);
+/// Something on its way was thrown away.
+static VIDEO_LOST: AtomicBool = AtomicBool::new(false);
+static NEW_VIDEO: Mutex<RefCell<Option<(PipeEnd<&'static Pipe>, Sound)>>> = Mutex::new(RefCell::new(None));
+static NEW_VIDEO_READY: AtomicBool = AtomicBool::new(false);
+/// Counts while the second core is alive.
+static CORE1_TICKS: AtomicU32 = AtomicU32::new(0);
+/// The sound goes with the pictures.
+static SOUND_ON: AtomicBool = AtomicBool::new(false);
+
 static NEED_SNAPSHOT: AtomicBool = AtomicBool::new(false);
 static FORCE_DRAW: AtomicBool = AtomicBool::new(false);
+/// The program swaps pages: the second core copies the screen before it draws
+/// it (see `x68k_frontend::steady`).
+static STEADY: AtomicBool = AtomicBool::new(false);
 static CORE1_DRAWS: AtomicU32 = AtomicU32::new(0);
 static CORE1_DRAW_MS_TOTAL: AtomicU32 = AtomicU32::new(0);
+/// What core 1 spends its time on, in 256 cycles: making the sound, talking
+/// to the USB, waiting for the registers of the next picture, copying the
+/// screen. The rest is the drawing itself.
+static CORE1_SPENT: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+const SPENT_SOUND: usize = 0;
+const SPENT_USB: usize = 1;
+const SPENT_WAIT: usize = 2;
+const SPENT_COPY: usize = 3;
+
+/// Add the time since `start` to one of `CORE1_SPENT`; returns the time now.
+#[inline(always)]
+fn spent(what: usize, start: u32) -> u32 {
+    let now = esp_hal::xtensa_lx::timer::get_cycle_count();
+    CORE1_SPENT[what].fetch_add(now.wrapping_sub(start) >> 8, Ordering::Relaxed);
+    now
+}
 
 #[derive(Clone, Copy)]
 struct VramPtrs {
     tvram: *const u8,
     gvram: *const u8,
     pcg: *const u8,
+    written: *const u8,
 }
 
 unsafe impl Send for VramPtrs {}
@@ -402,12 +452,98 @@ struct Core1Audio {
     chunk_buf: [i16; 64],
     local_target: u64,
     local_reset_gen: u32,
+    /// What the computer gets: the picture, its sound.
+    video: Option<(PipeEnd<&'static Pipe>, Sound)>,
+    /// When the sound for the pictures was last taken from `usb`'s buffer.
+    sound_time: Instant,
+    /// The chunk being sent is one of the sound's.
+    sending_sound: bool,
+}
+
+impl Core1Audio {
+    /// Send what there is of the picture and the sound, without waiting.
+    fn send_video(&mut self) {
+        if NEW_VIDEO_READY.load(Ordering::Acquire) {
+            NEW_VIDEO_READY.store(false, Ordering::Release);
+            critical_section::with(|cs| self.video = NEW_VIDEO.borrow(cs).borrow_mut().take());
+        }
+        let Some((scene, sound)) = self.video.as_mut() else { return };
+        if self.usb.take_cut_off() {
+            scene.clear();
+            sound.clear();
+            VIDEO_STUCK.store(self.usb.stuck as u32, Ordering::Relaxed);
+            VIDEO_LOST.store(true, Ordering::Release);
+        }
+        // A chunk that was begun has to be finished first.
+        if !self.usb.in_chunk() {
+            self.sending_sound = sound.waiting() > 0;
+            if !self.sending_sound && scene.waiting() == 0 {
+                return;
+            }
+        }
+        let n = if self.sending_sound { self.usb.send_chunks(sound) } else { self.usb.send_chunks(scene) };
+        VIDEO_BYTES.fetch_add(n as u32, Ordering::Relaxed);
+    }
+
+    /// Is the sound for the pictures wanted? Then nobody may be there to take
+    /// it from the buffer at its pace: do that here.
+    fn sound_for_pictures(&mut self, streaming: bool) -> bool {
+        let on = SOUND_ON.load(Ordering::Acquire) && self.video.is_some();
+        let ms = self.sound_time.elapsed().as_millis();
+        if !on || ms > 100 {
+            self.sound_time = Instant::now();
+        } else if ms > 0 {
+            self.sound_time += Duration::from_millis(ms);
+            if !streaming {
+                self.usb.skip_pcm(ms as usize * AUDIO_HZ as usize / 1000);
+            }
+        }
+        on
+    }
+
+    /// `n` samples of `chunk_buf` are ready.
+    fn push_sound(&mut self, n: usize, for_pictures: bool) {
+        self.usb.push_pcm(&self.chunk_buf[..n * 2]);
+        if let (true, Some((_, s))) = (for_pictures, self.video.as_mut()) {
+            s.push(&self.chunk_buf[..n * 2], picture_time());
+        }
+        CORE1_AUDIO_SAMPLES.fetch_add(n as u32, Ordering::Relaxed);
+    }
+}
+
+/// The state of the serial port's hardware, to find out why it stops.
+fn log_port(when: &str) {
+    let [depth, info, tx, ictl, isiz, octl, osiz, ints] = usb_composite::port_state();
+    info!(
+        "usb: {}: fifo {} info {} tx {}+{}, in ctl {:08X} siz {:08X}, out ctl {:08X} siz {:08X}, ints {:08X}, {} packets in, {} repairs",
+        when,
+        depth,
+        info,
+        tx & 0xFFFF,
+        tx >> 16,
+        ictl,
+        isiz,
+        octl,
+        osiz,
+        ints,
+        usb_composite::USB_OUT_PACKETS.load(Ordering::Relaxed),
+        usb_composite::USB_OUT_REPAIRS.load(Ordering::Relaxed)
+    );
+}
+
+/// The clock of the pictures and their sound, in milliseconds.
+fn picture_time() -> u32 {
+    Instant::now().duration_since_epoch().as_millis() as u32
 }
 
 impl display::TickHook for Core1Audio {
     fn on_tick(&mut self) {
+        CORE1_TICKS.fetch_add(1, Ordering::Relaxed);
         storage::wait_if_asked();
+        let start = esp_hal::xtensa_lx::timer::get_cycle_count();
         self.usb.poll();
+        self.send_video();
+        let start = spent(SPENT_USB, start);
         let mut do_reset = false;
         if AUDIO_HANDOFF_READY.swap(false, Ordering::AcqRel) {
             critical_section::with(|cs| {
@@ -440,11 +576,13 @@ impl display::TickHook for Core1Audio {
             self.usb.clear_pcm();
             return;
         }
+        let streaming = usb_composite::USB_AUDIO_STREAMING.load(Ordering::Acquire);
+        let for_pictures = self.sound_for_pictures(streaming);
         let mut did_synth = false;
         if usb_composite::USB_TEST_TONE.load(Ordering::Relaxed) {
             self.mixer.skip_until(self.local_target, &mut self.opm_q, &mut self.adpcm_q);
             self.usb.clear_pcm();
-        } else if usb_composite::USB_AUDIO_STREAMING.load(Ordering::Acquire) {
+        } else if streaming || for_pictures {
             if self.local_target > self.mixer.last_cycle().saturating_add(2_500_000) {
                 self.mixer.skip_until(self.local_target - 500_000, &mut self.opm_q, &mut self.adpcm_q);
                 CORE1_AUDIO_SKIPS.fetch_add(1, Ordering::Relaxed);
@@ -458,8 +596,7 @@ impl display::TickHook for Core1Audio {
                     &mut self.chunk_buf,
                 );
                 if n > 0 {
-                    self.usb.push_pcm(&self.chunk_buf[..n * 2]);
-                    CORE1_AUDIO_SAMPLES.fetch_add(n as u32, Ordering::Relaxed);
+                    self.push_sound(n, for_pictures);
                     let mut peak = CORE1_AUDIO_PEAK.load(Ordering::Relaxed);
                     let mut changed = false;
                     for &s in &self.chunk_buf[..n * 2] {
@@ -476,8 +613,8 @@ impl display::TickHook for Core1Audio {
                 } else if self.usb.pcm_len_frames() < 384 {
                     // Keep USB audio continuous with gentle >>7 ADPCM decay when emulation runs below 10 MHz.
                     let n = self.mixer.render_free_run(32, &mut self.chunk_buf);
-                    self.usb.push_pcm(&self.chunk_buf[..n * 2]);
-                    CORE1_AUDIO_SAMPLES.fetch_add(n as u32, Ordering::Relaxed);
+                    self.push_sound(n, for_pictures);
+                    CORE1_AUDIO_HELD.fetch_add(n as u32, Ordering::Relaxed);
                     did_synth = true;
                 }
             }
@@ -486,6 +623,7 @@ impl display::TickHook for Core1Audio {
             self.usb.clear_pcm();
         }
         if did_synth {
+            spent(SPENT_SOUND, start);
             self.usb.poll();
         }
     }
@@ -497,6 +635,7 @@ fn core1_main(
     core1_pkt: &'static mut DisplayPacket,
     core1_scratch: &'static mut [u16],
     mut audio: Core1Audio,
+    mut steady: Steady,
 ) -> ! {
     use display::TickHook as _;
     storage::core1_started();
@@ -517,6 +656,28 @@ fn core1_main(
             });
             NEED_SNAPSHOT.store(true, Ordering::Release);
         }
+        let copied = steady.look(&core1_pkt.video, frame_start.duration_since_epoch().as_millis() as u32);
+        STEADY.store(copied, Ordering::Release);
+        let (mut tvram, mut gvram) = (vram.tvram, vram.gvram);
+        if copied {
+            // The registers as they are now, not as they were when the last
+            // picture was begun; then the memories, before the next swap.
+            let start = esp_hal::xtensa_lx::timer::get_cycle_count();
+            NEED_SNAPSHOT.store(true, Ordering::Release);
+            while NEED_SNAPSHOT.load(Ordering::Acquire) && frame_start.elapsed() < Duration::from_millis(60) {
+                audio.on_tick();
+            }
+            critical_section::with(|cs| {
+                if let Some(src) = DISPLAY_PKT.borrow(cs).borrow().as_ref() {
+                    core1_pkt.copy_from(src);
+                }
+            });
+            let start = spent(SPENT_WAIT, start);
+            // SAFETY: the memories are as large as they have to be.
+            unsafe { steady.copy(&core1_pkt.video, vram.gvram, vram.tvram, vram.written, || audio.on_tick()) };
+            spent(SPENT_COPY, start);
+            (tvram, gvram) = (steady.tvram(), steady.gvram());
+        }
         if core1_pkt.tone != lcd.tone {
             lcd.set_tone(core1_pkt.tone, &mut audio);
         }
@@ -526,8 +687,8 @@ fn core1_main(
         unsafe {
             lcd.draw_snapshot(
                 &core1_pkt.video,
-                vram.tvram,
-                vram.gvram,
+                tvram,
+                gvram,
                 vram.pcg,
                 core1_pkt.view,
                 core1_scratch,
@@ -536,6 +697,7 @@ fn core1_main(
         }
         let draw_ms = frame_start.elapsed().as_millis() as u32;
         last_draw = frame_start;
+        trace::step(0x20);
         CORE1_DRAWS.fetch_add(1, Ordering::Relaxed);
         CORE1_DRAW_MS_TOTAL.fetch_add(draw_ms, Ordering::Relaxed);
     }
@@ -605,6 +767,26 @@ fn log_bench_window(label: &str, prof_label: &str, range: &str, m: &Machine, p: 
         other_ns_x10 / 10, other_ns_x10 % 10, oth_p, oth_f,
         wakeups, cyc_per_w, idle_p, idle_f, p.late
     );
+    let spent = |k: usize| CORE1_SPENT[k].swap(0, Ordering::Relaxed) as u64 * 256 / 240_000 * 1000 / ms;
+    info!(
+        "{}: core 1, of 1000 ms: sound {}, usb {}, wait {}, copy {} (both with the sound and usb meanwhile), {} pictures",
+        prof_label,
+        spent(SPENT_SOUND),
+        spent(SPENT_USB),
+        spent(SPENT_WAIT),
+        spent(SPENT_COPY),
+        c1_draws as u64 * 1000 / ms
+    );
+    info!(
+        "{}: sound for the USB: {} packets in {} ms, longest pause {} us, {} pauses over 0.9 ms; {} of {} samples only held the last notes",
+        prof_label,
+        usb_composite::USB_ISO_PACKETS.load(Ordering::Relaxed).wrapping_sub(p.start_iso_packets),
+        ms,
+        usb_composite::USB_LONGEST_GAP.load(Ordering::Relaxed) / 240,
+        usb_composite::USB_LONG_GAPS.load(Ordering::Relaxed),
+        CORE1_AUDIO_HELD.load(Ordering::Relaxed),
+        audio_samples
+    );
     info!(
         "{}: ibus miss={}/{} ({}.{:02}%) | dbus spiram miss={}/{} ({}.{:02}%) | dbus flash miss={}",
         prof_label,
@@ -666,6 +848,7 @@ fn main() -> ! {
     let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
     let reason = reset_reason();
     let mut want_drive = drive::take_request();
+    let (starts, ended_at, panic_line) = trace::begin();
     info!("x68k-esp32s3 {} start (reset_reason={:?})", env!("CARGO_PKG_VERSION"), reason);
 
     // Use the 64 KB reclaimed bootloader RAM region as internal SRAM heap,
@@ -689,6 +872,11 @@ fn main() -> ! {
     lcd.init();
     lcd.fill(BLUE);
     info!("panel: initialised, SPI {} MHz, filled blue (reset_reason={:?})", LCD_MHZ, reason);
+    info!("start {} since power on, the one before ended at step {:02X} (panic: line {})", starts, ended_at, panic_line);
+    for (i, n) in [starts, reason.map_or(0, |r| r as u32), ended_at].into_iter().enumerate() {
+        trace::show(&mut lcd, 16 + i * 44, 176, n, 0xFFFF, BLUE);
+    }
+    reached(&mut lcd, 1);
     // Pause briefly with the blue screen visible before touching PSRAM so
     // logs remain easy to read if anything fails later. BOOT pressed from now
     // on (not during the reset, which would start the ROM's download mode)
@@ -706,6 +894,7 @@ fn main() -> ! {
         }
     }
 
+    reached(&mut lcd, 2);
     // 8 MB octal PSRAM for the X68000's memories, tested before use.
     // Match flash_frequency to the 40 MHz DIO flash header so octal_spi_impl
     // does not overclock SPI0 XIP flash to 80 MHz without timing tuning.
@@ -718,18 +907,23 @@ fn main() -> ! {
             ..Default::default()
         },
     );
+    reached(&mut lcd, 3);
     let (start, size) = psram.raw_parts();
     if size == 0 {
         fail(&mut lcd, Step::Psram, RED, "PSRAM not found");
     }
     let t = Instant::now();
+    info!("PSRAM: test {} bytes at {:p}", size, start);
+    reached(&mut lcd, 4);
     let bad = test_psram(start, size, || want_drive |= boot_button.is_low());
     info!("PSRAM: {} bytes at {:p}, test {} bad words in {} ms", size, start, bad, t.elapsed().as_millis());
+    reached(&mut lcd, 5);
     if bad != 0 {
         fail(&mut lcd, Step::Psram, RED, &format!("PSRAM test: {} bad words", bad));
     }
     esp_alloc::psram_allocator!(&psram);
     info!("heap: {} bytes free", esp_alloc::HEAP.free());
+    reached(&mut lcd, 6);
     mark(&mut lcd, Step::Psram, GREEN);
 
     // USB-OTG will be initialized on Core 1 after all boot checks finish so
@@ -749,6 +943,7 @@ fn main() -> ! {
     if want_drive || boot_button.is_low() {
         drive::run(&mut lcd, part, Usb::new_fs(usb_fs, usb_dp, usb_dm), &boot_button, drive::Reason::Asked);
     }
+    reached(&mut lcd, 7);
     let fs = match storage::Fs::mount(part.clone()) {
         Ok(f) => f,
         Err(e) => {
@@ -768,6 +963,7 @@ fn main() -> ! {
             drive::run(&mut lcd, part, Usb::new_fs(usb_fs, usb_dp, usb_dm), &boot_button, drive::Reason::NoRom);
         }
     };
+    reached(&mut lcd, 8);
     let cgrom = fs.read_file("CGROM.DAT");
     if cgrom.is_none() {
         info!("CGROM.DAT not found: text will be invisible");
@@ -808,6 +1004,7 @@ fn main() -> ! {
         );
     }
     mark(&mut lcd, Step::Machine, GREEN);
+    reached(&mut lcd, 9);
     let mut disks = floppies::sorted(files.iter().map(|f| f.name.as_str()));
     disks.retain(|name| {
         let ok = fs.disk(name).is_some_and(|d| Floppy::new(Box::new(d), false).is_some());
@@ -866,17 +1063,23 @@ fn main() -> ! {
         tvram: m.bus.mem.tvram.as_ptr(),
         gvram: m.bus.mem.gvram.as_ptr(),
         pcg: m.bus.sprite.pcg.as_ptr(),
+        written: m.bus.mem.written.as_ptr(),
     };
+    let steady = Steady::new();
     let core1_scratch: &'static mut [u16] = unsafe { &mut *core::ptr::addr_of_mut!(CORE1_SCRATCH) };
 
+    reached(&mut lcd, 0x0A);
     let mut cpu_control = CpuControl::new(peripherals.CPU_CTRL);
     let _app_core = cpu_control
         .start_app_core(unsafe { &mut *core::ptr::addr_of_mut!(APP_CORE_STACK) }, move || {
             // Switch console output from USB-Serial-JTAG to USB-OTG CDC ring buffer.
             usb_composite::USB_CDC_ACTIVE.store(true, Ordering::Release);
+            trace::step(0x10);
             let usb_otg = Usb::new_fs(usb_fs, usb_dp, usb_dm);
             let mut usb = usb_composite::UsbComposite::new(usb_otg);
+            trace::step(0x11);
             usb.poll();
+            trace::step(0x12);
             let audio = Core1Audio {
                 usb,
                 mixer: core1_mixer,
@@ -885,8 +1088,11 @@ fn main() -> ! {
                 chunk_buf: [0i16; 64],
                 local_target: 0,
                 local_reset_gen: 0,
+                video: None,
+                sound_time: Instant::now(),
+                sending_sound: false,
             };
-            core1_main(lcd, vram_ptrs, core1_pkt, core1_scratch, audio);
+            core1_main(lcd, vram_ptrs, core1_pkt, core1_scratch, audio, steady);
         })
         .unwrap();
     info!("display+usb+audio: running on Core 1 (SPI {} MHz, interval {} ms, {} Hz)", LCD_MHZ, DRAW_INTERVAL_MS, AUDIO_HZ);
@@ -912,6 +1118,13 @@ fn main() -> ! {
     // Since when BOOT is held; a second press is needed after it took effect.
     let mut boot_held: Option<Instant> = None;
     let mut boot_used = false;
+    // Pictures for the page: when it last asked, and since when they go out.
+    let mut video_packets = 0u32;
+    let mut video_time = Instant::now();
+    let mut video_since: Option<Instant> = None;
+    let (mut core1_ticks, mut core1_time, mut watched) = (0u32, Instant::now(), Instant::now());
+    let mut scene: Option<SceneSender<&'static Pipe>> = None;
+    let (mut sent, mut left_out, mut pack_us, mut pack_max) = (0u32, 0u32, 0u64, 0u64);
 
     loop {
         // Input from the CDC terminal (or 1200-baud bootloader request).
@@ -952,6 +1165,62 @@ fn main() -> ! {
             term.release_all();
             say("\r\n[pad] joystick input stopped, buttons released\r\n");
         }
+        if term.video_packets != video_packets {
+            video_packets = term.video_packets;
+            video_time = Instant::now();
+            if core::mem::take(&mut term.video_afresh) {
+                if let Some(s) = scene.as_mut() {
+                    s.renew();
+                }
+            }
+        }
+        let video = term.video && video_time.elapsed() < Duration::from_millis(VIDEO_TIMEOUT_MS);
+        if video && video_since.is_none() {
+            if let Some(s) = scene.as_mut() {
+                s.renew();
+            } else {
+                let pipe: &'static Pipe = Box::leak(Box::new(Pipe::new(scene::PIPE)));
+                scene = Some(SceneSender::new(pipe));
+                let ends = (PipeEnd(pipe), Sound::new(AUDIO_HZ as u16));
+                critical_section::with(|cs| *NEW_VIDEO.borrow(cs).borrow_mut() = Some(ends));
+                NEW_VIDEO_READY.store(true, Ordering::Release);
+            }
+            (sent, left_out, pack_us, pack_max) = (0, 0, 0, 0);
+            VIDEO_BYTES.store(0, Ordering::Relaxed);
+            video_since = Some(Instant::now());
+            log_port("video on");
+        } else if let (false, Some(since)) = (video, video_since) {
+            video_since = None;
+            log_port("video off");
+            let ms = since.elapsed().as_millis().max(1);
+            let bytes = VIDEO_BYTES.load(Ordering::Relaxed) as u64;
+            info!(
+                "video: {} pictures in {} ms ({}.{}/s), {} left out, packing {} us on average, {} at most, {} KB ({} KB/s), stuck {}, last request {} ms ago",
+                sent,
+                ms,
+                sent as u64 * 1000 / ms,
+                sent as u64 * 10000 / ms % 10,
+                left_out,
+                pack_us / (sent + left_out).max(1) as u64,
+                pack_max,
+                bytes / 1024,
+                bytes * 1000 / 1024 / ms,
+                VIDEO_STUCK.load(Ordering::Relaxed),
+                video_time.elapsed().as_millis()
+            );
+        }
+        // The second core has stopped (a panic there cannot be seen: it runs
+        // the panel and USB). Start again; the panel then shows how it ended.
+        let ticks = CORE1_TICKS.load(Ordering::Relaxed);
+        if ticks != core1_ticks || watched.elapsed() > Duration::from_millis(1000) {
+            (core1_ticks, core1_time) = (ticks, Instant::now());
+        } else if core1_time.elapsed() > Duration::from_millis(5000) {
+            usb_composite::leave_bus();
+            esp_hal::system::software_reset();
+        }
+        watched = Instant::now();
+        let sound = video && term.video_sound;
+        SOUND_ON.store(sound, Ordering::Release);
         let joy = term.take_joy();
         m.set_joy(0, joy[0]);
         m.set_joy(1, joy[1]);
@@ -1018,13 +1287,17 @@ fn main() -> ! {
                 }
                 Command::Stats => {
                     dump_boot_log();
-                    let secs = boot.elapsed().as_millis() as f64 / 1000.0;
+                    // Tenths of seconds. (Formatting floating point numbers
+                    // would add 16 KB of code.)
+                    let (emulated, real) = (m.cycles() / 1_000_000, boot.elapsed().as_millis() / 100);
                     say(&format!(
-                        "frames {} cycles {} ({:.1} s emulated in {:.1} s), pc {:06X}, fdc sectors {}, opm_keyons {}, adpcm_bytes {}, audio {}Hz, usb_audio={}, iso_pkts={}, underruns={}, iso_resets={}, skips={}, heap free {}, pace {}\r\n",
+                        "frames {} cycles {} ({}.{} s emulated in {}.{} s), pc {:06X}, fdc sectors {}, opm_keyons {}, adpcm_bytes {}, audio {}Hz, usb_audio={}, iso_pkts={}, underruns={}, iso_resets={}, skips={}, heap free {}, pace {}\r\n",
                         frames,
                         m.cycles(),
-                        m.cycles() as f64 / 1e7,
-                        secs,
+                        emulated / 10,
+                        emulated % 10,
+                        real / 10,
+                        real % 10,
                         m.cpu.pc,
                         m.bus.fdc.sectors_read,
                         m.bus.opm.keyon_count,
@@ -1195,8 +1468,30 @@ fn main() -> ! {
             FORCE_DRAW.store(true, Ordering::Release);
         }
 
+        if let (Some(s), Some(_)) = (scene.as_mut(), video_since) {
+            let t = Instant::now();
+            if VIDEO_LOST.swap(false, Ordering::AcqRel) {
+                s.renew();
+            }
+            s.stuck = VIDEO_STUCK.load(Ordering::Relaxed) as u16;
+            if s.frame(&mut m.bus, picture_time()) {
+                sent += 1;
+            } else {
+                left_out += 1;
+            }
+            let us = t.elapsed().as_micros();
+            pack_us += us;
+            pack_max = pack_max.max(us);
+        }
+
         if NEED_SNAPSHOT.load(Ordering::Acquire) {
             let t_draw = Instant::now();
+            if STEADY.load(Ordering::Acquire) && m.bus.sprite_split_count == 0 {
+                // Programs swap their pages right after a frame has ended:
+                // 1.2 ms later that is done, and nothing on the screen changes
+                // until the next one.
+                m.run_until(m.cycles() + 12_000);
+            }
             critical_section::with(|cs| {
                 if let Some(pkt) = DISPLAY_PKT.borrow(cs).borrow_mut().as_mut() {
                     pkt.video.update_from_bus(&m.bus);
@@ -1244,6 +1539,10 @@ fn main() -> ! {
         // screen updates included.
         if frames == 900 || frames == 3600 || frames == 4800 || frames == 6900 {
             CORE1_AUDIO_PEAK.store(0, Ordering::Relaxed);
+            CORE1_SPENT.iter().for_each(|t| t.store(0, Ordering::Relaxed));
+            for t in [&CORE1_AUDIO_HELD, &usb_composite::USB_LONGEST_GAP, &usb_composite::USB_LONG_GAPS] {
+                t.store(0, Ordering::Relaxed);
+            }
             prof = Some(ProfState {
                 start: Instant::now(),
                 start_cycles: m.cycles(),
@@ -1255,6 +1554,7 @@ fn main() -> ! {
                 start_opm_keyons: m.bus.opm.keyon_count,
                 start_adpcm_bytes: m.bus.adpcm.bytes_played,
                 start_audio_samples: CORE1_AUDIO_SAMPLES.load(Ordering::Relaxed),
+                start_iso_packets: usb_composite::USB_ISO_PACKETS.load(Ordering::Relaxed),
                 run_us: 0,
                 audio_us: 0,
                 draw_us: 0,
