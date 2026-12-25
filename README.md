@@ -1,5 +1,12 @@
 # esp32-x68k
 
+**English**: A Sharp X68000 emulator written in Rust, running on an ESP32-S3 with a small ILI9341 LCD. It boots Human68k and plays X68000 games with graphics and sound, at full speed (99–100% of the original 10 MHz machine in the games tested).
+
+- FM and ADPCM sound over USB. Play with a gamepad (tested with a PS5 controller) or keyboard through a web page in Chrome or Edge.
+- Includes [DEEPER](games/deeper/), an original 3D shooter for the X68000 (MIT).
+- ROMs and the OS are **not** included. You need to provide your own.
+- The documentation is in Japanese. Unofficial hobby project, no warranty. MIT License.
+
 Rust で書いた X68000（シャープ、1987年）のエミュレーター。ESP32-S3 の上で Human68k を起動し、X68000 のゲームを絵と音つきで、ほぼ実機と同じ速さで動かせます。
 
 - ライセンス: MIT（Copyright (c) 2026 haruka_apps）
